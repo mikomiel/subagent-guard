@@ -708,13 +708,7 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 			return RoleConfig{}, fmt.Errorf("role %q api_key_env is only valid for backend \"scout\"", name)
 		}
 		if len(bytes.TrimSpace(rr.MaxTurns)) > 0 {
-			v, verr := decodeIntDefault("roles."+name+".max_turns", rr.MaxTurns, 0, minScoutMaxTurns, maxScoutMaxTurns)
-			if verr != nil {
-				return RoleConfig{}, verr
-			}
-			if v != 0 {
-				return RoleConfig{}, fmt.Errorf("role %q max_turns is only valid for backend \"scout\"", name)
-			}
+			return RoleConfig{}, fmt.Errorf("role %q max_turns is only valid for backend \"scout\"", name)
 		}
 	}
 

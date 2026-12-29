@@ -64,6 +64,18 @@ func Run(ctx context.Context, req Request) (err error) {
 		return err
 	}
 	messages = append(messages, Message{Role: "user", Text: req.Prompt})
+	defer func() {
+		if strings.TrimSpace(req.SessionPath) == "" || len(messages) == 0 {
+			return
+		}
+		if serr := saveSessionAtomic(req.SessionPath, messages); serr != nil {
+			if err != nil {
+				err = fmt.Errorf("%w; save session: %v", err, serr)
+			} else {
+				err = serr
+			}
+		}
+	}()
 
 	maxTurns := req.Role.MaxTurns
 	if maxTurns <= 0 {
@@ -95,9 +107,6 @@ func Run(ctx context.Context, req Request) (err error) {
 		})
 
 		if len(comp.ToolCalls) == 0 {
-			if serr := saveSessionAtomic(req.SessionPath, messages); serr != nil {
-				return serr
-			}
 			return nil
 		}
 
@@ -126,9 +135,6 @@ func Run(ctx context.Context, req Request) (err error) {
 		}
 	}
 
-	if serr := saveSessionAtomic(req.SessionPath, messages); serr != nil {
-		return fmt.Errorf("%w; save session: %v", ErrMaxTurnsExceeded, serr)
-	}
 	return ErrMaxTurnsExceeded
 }
 

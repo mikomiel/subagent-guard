@@ -461,6 +461,7 @@ func TestParseScoutBackend(t *testing.T) {
 		{"raw api_key rejected", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","api_key":"secret"}}}`, "decode role"},
 		{"max_turns too high", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","max_turns":65}}}`, "<= 64"},
 		{"negative max_turns", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","max_turns":-1}}}`, "negative"},
+		{"max_turns 0 on pi rejected", `{"roles":{"p":{"backend":"pi","max_turns":0}}}`, "only valid for backend"},
 		{"api_family on pi rejected", `{"roles":{"p":{"backend":"pi","api_family":"openai"}}}`, "only valid for backend"},
 		{"base_url on command rejected", `{"roles":{"c":{"backend":"command","command":["/bin/true"],"base_url":"https://api.example.test/v1"}}}`, "only valid for backend"},
 	}

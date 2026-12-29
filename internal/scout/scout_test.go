@@ -24,7 +24,10 @@ func setupFixture(t *testing.T) (workDir, outsideSecret string) {
 	if err := os.MkdirAll(filepath.Join(workDir, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(workDir, "sub"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(workDir, "sub", ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "sub", ".git", "config"), []byte("nested-secret-git-config\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(outsideSecret, []byte("top-secret\n"), 0o600); err != nil {
@@ -71,11 +74,29 @@ func TestToolboxConfinementAndTools(t *testing.T) {
 	if _, err := tb.Execute(t.Context(), "read", []byte(`{"path":"bin.dat"}`)); err == nil || !strings.Contains(err.Error(), "binary") {
 		t.Fatalf("expected binary refusal, got %v", err)
 	}
-	// traversal, outside symlink, and in-workspace .git symlinks refused across all tools
-	for _, bad := range []string{`{"path":"../secret.txt"}`, `{"path":"/etc/passwd"}`, `{"path":".git/HEAD"}`, `{"path":"escape.txt"}`, `{"path":"leak"}`, `{"path":"gitlink/config"}`} {
+	// traversal, outside symlink, nested .git, and in-workspace .git symlinks refused across all tools
+	for _, bad := range []string{`{"path":"../secret.txt"}`, `{"path":"/etc/passwd"}`, `{"path":".git/HEAD"}`, `{"path":"sub/.git"}`, `{"path":"sub/.git/config"}`, `{"path":"escape.txt"}`, `{"path":"leak"}`, `{"path":"gitlink/config"}`} {
 		if _, err := tb.Execute(t.Context(), "read", []byte(bad)); err == nil {
 			t.Fatalf("read %s unexpectedly succeeded", bad)
 		}
+	}
+	for _, bad := range []string{`{"path":"sub/.git"}`, `{"path":"sub/.git/config"}`} {
+		if _, err := tb.Execute(t.Context(), "ls", []byte(bad)); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Fatalf("ls %s expected .git refusal, got %v", bad, err)
+		}
+		if _, err := tb.Execute(t.Context(), "find", []byte(bad)); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Fatalf("find %s expected .git refusal, got %v", bad, err)
+		}
+		grepArg := `{"pattern":"nested-secret","path":` + bad[len(`{"path":`):]
+		if _, err := tb.Execute(t.Context(), "grep", []byte(grepArg)); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Fatalf("grep %s expected .git refusal, got %v", grepArg, err)
+		}
+	}
+	if subLS, err := tb.Execute(t.Context(), "ls", []byte(`{"path":"sub"}`)); err != nil || strings.Contains(subLS, ".git") {
+		t.Fatalf("ls sub leaked nested .git: out=%q err=%v", subLS, err)
+	}
+	if nestedFind, err := tb.Execute(t.Context(), "find", []byte(`{"path":"sub"}`)); err != nil || strings.Contains(nestedFind, ".git") {
+		t.Fatalf("find sub leaked nested .git: out=%q err=%v", nestedFind, err)
 	}
 	for _, bad := range []string{`{"path":"leak"}`, `{"path":"gitlink"}`, `{"path":"gitlink/config"}`} {
 		if _, err := tb.Execute(t.Context(), "ls", []byte(bad)); err == nil || !strings.Contains(err.Error(), "symlink") {
@@ -90,7 +111,7 @@ func TestToolboxConfinementAndTools(t *testing.T) {
 		}
 	}
 	if secretOut, err := tb.Execute(t.Context(), "grep", []byte(`{"pattern":"secret-git-config"}`)); err != nil || strings.Contains(secretOut, "secret-git-config") {
-		t.Fatalf("grep leaked .git symlink content: out=%q err=%v", secretOut, err)
+		t.Fatalf("grep leaked .git content: out=%q err=%v", secretOut, err)
 	}
 
 	// grep skips binary, .git, and symlink cycles
@@ -318,5 +339,82 @@ func TestScoutErrorRedactsAPIKeyAcrossTruncationBoundary(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "[redacted]") {
 		t.Fatalf("expected [redacted] marker in error, got %v", err)
+	}
+}
+
+func TestScoutPersistsSessionOnTurnError(t *testing.T) {
+	t.Parallel()
+
+	workDir, _ := setupFixture(t)
+	var step atomic.Int32
+	var resumedHasHistory atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+			t.Errorf("decode req: %v", err)
+		}
+		switch step.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]}}]}`))
+		case 2:
+			http.Error(w, "temporary upstream failure", http.StatusInternalServerError)
+		default:
+			raw, _ := jsonv2.Marshal(body["messages"])
+			if strings.Contains(string(raw), "alpha match") && strings.Contains(string(raw), "resume after error") {
+				resumedHasHistory.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"resumed ok"}}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	role := config.RoleConfig{
+		Backend:   "scout",
+		APIFamily: "openai",
+		Model:     "example-scout",
+		BaseURL:   srv.URL + "/v1",
+		Readonly:  true,
+		Tools:     []string{"read"},
+		MaxTurns:  4,
+	}
+	sess := filepath.Join(t.TempDir(), "session.jsonl")
+	err := Run(t.Context(), Request{
+		Role:        role,
+		Workdir:     workDir,
+		Prompt:      "first attempt",
+		SessionPath: sess,
+	})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected HTTP 500 error, got %v", err)
+	}
+	info, serr := os.Stat(sess)
+	if serr != nil {
+		t.Fatalf("expected persisted session.jsonl after turn-2 error: %v", serr)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("session.jsonl mode = %o, want 0600", info.Mode().Perm())
+	}
+	rawSess, rerr := os.ReadFile(sess)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if !strings.Contains(string(rawSess), "alpha match") {
+		t.Fatalf("persisted session missing turn-1 tool output: %s", string(rawSess))
+	}
+
+	var events bytes.Buffer
+	if err := Run(t.Context(), Request{
+		Role:        role,
+		Workdir:     workDir,
+		Prompt:      "resume after error",
+		SessionPath: sess,
+		EventWriter: &events,
+	}); err != nil {
+		t.Fatalf("resumed Run() error = %v", err)
+	}
+	if !resumedHasHistory.Load() || !strings.Contains(events.String(), "resumed ok") {
+		t.Fatalf("resumed Run() did not transmit persisted turn-1 transcript: events=%s", events.String())
 	}
 }

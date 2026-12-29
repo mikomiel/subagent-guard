@@ -617,7 +617,7 @@ func (t *Toolbox) rejectSymlinkComponents(rel string) error {
 }
 
 func isGitPath(p string) bool {
-	return p == ".git" || strings.HasPrefix(p, ".git/")
+	return slices.Contains(strings.Split(strings.ReplaceAll(p, "\\", "/"), "/"), ".git")
 }
 
 func readProbe(r io.Reader) ([]byte, error) {
