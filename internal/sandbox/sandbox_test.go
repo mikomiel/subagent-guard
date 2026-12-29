@@ -565,6 +565,128 @@ func TestStageRoleConfigWithModels(t *testing.T) {
 	}
 }
 
+func TestPlannerPiBinaryMountValidation(t *testing.T) {
+	t.Parallel()
+
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(tmp, "work")
+	stateDir := filepath.Join(tmp, "state")
+	stageDir := filepath.Join(stateDir, "stage")
+	childDir := filepath.Join(stateDir, "child")
+	piTree := filepath.Join(tmp, "pi-tree")
+	outsideDir := filepath.Join(tmp, "outside")
+	for _, d := range []string{workDir, stageDir, childDir, filepath.Join(piTree, "releases", "1"), filepath.Join(piTree, "current", "bin"), outsideDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	realCLI := filepath.Join(piTree, "releases", "1", "cli.js")
+	if err := os.WriteFile(realCLI, []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	internalLink := filepath.Join(piTree, "current", "bin", "pi")
+	if err := os.Symlink(filepath.Join("..", "..", "releases", "1", "cli.js"), internalLink); err != nil {
+		t.Fatal(err)
+	}
+	outsideCLI := filepath.Join(outsideDir, "cli.js")
+	if err := os.WriteFile(outsideCLI, []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapingLink := filepath.Join(piTree, "current", "bin", "pi-escape")
+	if err := os.Symlink(outsideCLI, escapingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	basePlanner := &Planner{
+		TargetOS: "linux",
+		LookPath: func(string) (string, error) { return "/usr/bin/bwrap", nil },
+		Lstat: func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/bin":
+				return fakeInfo{name: "bin", mode: os.ModeSymlink | 0o777}, nil
+			case "/sbin", "/lib", "/lib64":
+				return nil, os.ErrNotExist
+			default:
+				return os.Lstat(path)
+			}
+		},
+		Stat: func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/usr", "/usr/local":
+				return fakeInfo{name: filepath.Base(path), mode: os.ModeDir | 0o755}, nil
+			case "/usr/local/bin/pi", "/bin/pi":
+				return fakeInfo{name: "pi", mode: 0o755}, nil
+			case "/etc/ssl", "/etc/ca-certificates", "/etc/pki":
+				return nil, os.ErrNotExist
+			default:
+				return os.Stat(path)
+			}
+		},
+		Readlink: func(path string) (string, error) {
+			if path == "/bin" {
+				return "usr/bin", nil
+			}
+			return os.Readlink(path)
+		},
+		EvalSymlinks: func(path string) (string, error) {
+			switch path {
+			case "/usr/local/bin/pi":
+				return "/usr/local/bin/pi", nil
+			case "/bin/pi":
+				return "/usr/bin/pi", nil
+			default:
+				return filepath.EvalSymlinks(path)
+			}
+		},
+	}
+
+	planWith := func(binary string, roBinds []string) (Plan, error) {
+		return basePlanner.Plan(PlanRequest{
+			Sandbox:    config.SandboxConfig{Enabled: true, Fallback: "fail", ReadOnlyBinds: roBinds},
+			Role:       config.RoleConfig{Backend: "pi", Binary: binary, Readonly: true, MaxHeapMB: 128},
+			Workdir:    workDir,
+			StateDir:   stateDir,
+			StageDir:   stageDir,
+			ChildDir:   childDir,
+			WorkerArgv: []string{binary, "--mode", "json"},
+		})
+	}
+
+	if _, err := planWith(internalLink, nil); !errors.Is(err, ErrSandboxUnavailable) || !strings.Contains(err.Error(), "sandbox.read_only_binds") {
+		t.Fatalf("expected ErrSandboxUnavailable mentioning sandbox.read_only_binds, got %v", err)
+	}
+	if _, err := planWith(escapingLink, []string{piTree}); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("expected ErrSandboxUnavailable for escaping symlink, got %v", err)
+	}
+	if _, err := planWith(filepath.Join(tmp, "missing-pi"), []string{piTree}); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("expected ErrSandboxUnavailable for missing binary, got %v", err)
+	}
+	if _, err := planWith(piTree, []string{piTree}); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("expected ErrSandboxUnavailable for directory binary, got %v", err)
+	}
+
+	planBound, err := planWith(internalLink, []string{piTree})
+	if err != nil {
+		t.Fatalf("bound internal symlink Plan() error = %v", err)
+	}
+	if !containsSeq(planBound.Argv, "--ro-bind", piTree, piTree) {
+		t.Fatalf("expected --ro-bind %s %s in argv: %v", piTree, piTree, planBound.Argv)
+	}
+	if !containsSeq(planBound.Argv, "--", internalLink, "--mode", "json") {
+		t.Fatalf("expected inner argv starting with %s: %v", internalLink, planBound.Argv)
+	}
+	if _, err := planWith("/usr/local/bin/pi", nil); err != nil {
+		t.Fatalf("/usr/local/bin/pi Plan() error = %v", err)
+	}
+	if _, err := planWith("/bin/pi", nil); err != nil {
+		t.Fatalf("/bin/pi merged-/usr Plan() error = %v", err)
+	}
+}
+
 func TestPlannerGitPointerSecurityAndInWorkdirOverlay(t *testing.T) {
 	t.Parallel()
 

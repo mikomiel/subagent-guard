@@ -248,6 +248,7 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 		return Plan{}, fmt.Errorf("%w: mandatory /usr directory is unavailable", ErrSandboxUnavailable)
 	}
 	argv = append(argv, "--ro-bind", "/usr", "/usr")
+	mountedRO := []string{"/usr"}
 
 	for _, entry := range standardRootEntries {
 		info, lerr := p.lstat(entry)
@@ -266,10 +267,12 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 				return Plan{}, fmt.Errorf("%w: unexpected symlink %s -> %q", ErrSandboxUnavailable, entry, target)
 			}
 			argv = append(argv, "--symlink", target, entry)
+			mountedRO = append(mountedRO, entry)
 			continue
 		}
 		if info.IsDir() {
 			argv = append(argv, "--ro-bind", entry, entry)
+			mountedRO = append(mountedRO, entry)
 			continue
 		}
 		return Plan{}, fmt.Errorf("%w: %s is neither a symlink nor a directory", ErrSandboxUnavailable, entry)
@@ -278,6 +281,7 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 	for _, entry := range optionalROBinds {
 		if _, serr := p.stat(entry); serr == nil {
 			argv = append(argv, "--ro-bind", entry, entry)
+			mountedRO = append(mountedRO, entry)
 		}
 	}
 	if allowNet {
@@ -294,6 +298,14 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 	}
 	for _, resolved := range preBinds {
 		argv = append(argv, "--ro-bind", resolved, resolved)
+		mountedRO = append(mountedRO, resolved)
+	}
+	mountedRO = append(mountedRO, nestedBinds...)
+
+	if req.Role.Backend == "pi" && req.Role.Binary != "" {
+		if err := p.validatePiBinaryMount(req.Role.Binary, mountedRO); err != nil {
+			return Plan{}, err
+		}
 	}
 
 	argv = append(
@@ -401,6 +413,44 @@ func (p *Planner) partitionReadOnlyBinds(binds []string, canonWork string, prote
 		}
 	}
 	return preBinds, nestedBinds, nil
+}
+
+func (p *Planner) validatePiBinaryMount(binary string, mountedRO []string) error {
+	binPath := filepath.Clean(binary)
+	if !filepath.IsAbs(binPath) || binPath == "/" {
+		return fmt.Errorf("%w: role binary %q must be an absolute non-root path", ErrSandboxUnavailable, binary)
+	}
+	info, err := p.stat(binPath)
+	if err != nil {
+		return fmt.Errorf("%w: role binary %q: %v", ErrSandboxUnavailable, binPath, err)
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: role binary %q must be a regular file", ErrSandboxUnavailable, binPath)
+	}
+	resolvedBin, err := p.evalSymlinks(binPath)
+	if err != nil {
+		return fmt.Errorf("%w: resolve role binary %q: %v", ErrSandboxUnavailable, binPath, err)
+	}
+	resolvedBin = filepath.Clean(resolvedBin)
+
+	if !isCoveredByAny(binPath, mountedRO) || !isCoveredByAny(resolvedBin, mountedRO) {
+		return fmt.Errorf(
+			"%w: role binary %q (resolved %q) is not inside any read-only sandbox mount; add its directory to sandbox.read_only_binds",
+			ErrSandboxUnavailable,
+			binPath,
+			resolvedBin,
+		)
+	}
+	return nil
+}
+
+func isCoveredByAny(path string, roots []string) bool {
+	for _, root := range roots {
+		if isWithin(path, root) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Planner) resolveBwrap(configured string) (string, error) {

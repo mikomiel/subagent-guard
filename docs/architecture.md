@@ -98,8 +98,10 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
 `runner.BuildPiArgv` builds an isolated headless Pi command (`--mode json -p
 --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files
 --no-approve`), using optional `roles.<name>.binary` (default `"pi"`) when the
-raw executable is outside `PATH` or shadowed by a wrapper, and inserts `--`
-before prompts starting with `-`.
+raw executable is outside `PATH` or shadowed by a wrapper (with
+`sandbox.enabled: true`, the binary and its resolved symlink target must lie
+inside a read-only sandbox mount such as `/usr`, `/usr/local`, or
+`sandbox.read_only_binds`), and inserts `--` before prompts starting with `-`.
 
 ## Bubblewrap confinement, staging, and locks (`internal/sandbox`)
 
@@ -115,7 +117,10 @@ before prompts starting with `-`.
   targets for real Git metadata markers and safety bounds, overlays `.git`
   (plus linked-worktree `gitdir`/`commondir` targets, inside or outside
   `workdir`) and nested `read_only_binds` read-only after `--bind` for writable
-  roles, and rewrites Pi's `--session` path to `/run/subagent/run/session.jsonl`.
+  roles, verifies that any `roles.<name>.binary` (and its resolved symlink
+  target) lies inside a read-only sandbox mount or fails closed with
+  `ErrSandboxUnavailable`, and rewrites Pi's `--session` path to
+  `/run/subagent/run/session.jsonl`.
   Live `bwrap` tests in `bwrap_integration_test.go` are strictly opt-in via
   `SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` in an isolated Linux VM.
 - **Ephemeral role staging (`stage.go`)**: Writes only the resolved role

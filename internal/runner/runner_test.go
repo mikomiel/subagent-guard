@@ -1455,6 +1455,18 @@ func TestManagerScoutBackendLifecycleAndPolicies(t *testing.T) {
 	}
 }
 
+type stubFileInfo struct {
+	name string
+	mode fs.FileMode
+}
+
+func (f stubFileInfo) Name() string       { return f.name }
+func (f stubFileInfo) Size() int64        { return 0 }
+func (f stubFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f stubFileInfo) ModTime() time.Time { return time.Time{} }
+func (f stubFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f stubFileInfo) Sys() any           { return nil }
+
 func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX script test")
@@ -1533,6 +1545,138 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 	t.Cleanup(func() { _ = sbMgr.Close() })
 	if _, err := sbMgr.Spawn(context.Background(), SpawnRequest{Role: "custom", Workdir: workDir, Prompt: "hello"}); err == nil || !strings.Contains(err.Error(), "pi_models_path") {
 		t.Fatalf("expected pi_models_path failure before launch, got %v", err)
+	}
+
+	// Enabled-sandbox planner validation and staged models.json lifecycle (no real bwrap exec).
+	canonTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piTree := filepath.Join(canonTmp, "pi-tree")
+	if err := os.Mkdir(piTree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	treePi := filepath.Join(piTree, "pi")
+	if err := os.WriteFile(treePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	modelsPath := filepath.Join(canonTmp, "models.json")
+	modelsJSON := `{"providers":{"example":{"baseUrl":"https://api.example.test/v1"}}}` + "\n"
+	if err := os.WriteFile(modelsPath, []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canonWork := filepath.Join(canonTmp, "work")
+	fakePlanner := &sandbox.Planner{
+		TargetOS: "linux",
+		LookPath: func(string) (string, error) { return "/usr/bin/bwrap", nil },
+		Lstat: func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/bin":
+				return stubFileInfo{name: "bin", mode: os.ModeSymlink | 0o777}, nil
+			case "/sbin", "/lib", "/lib64":
+				return nil, os.ErrNotExist
+			default:
+				return os.Lstat(path)
+			}
+		},
+		Stat: func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/usr":
+				return stubFileInfo{name: "usr", mode: os.ModeDir | 0o755}, nil
+			case "/usr/local", "/etc/ssl", "/etc/ca-certificates", "/etc/pki":
+				return nil, os.ErrNotExist
+			default:
+				return os.Stat(path)
+			}
+		},
+		Readlink: func(path string) (string, error) {
+			if path == "/bin" {
+				return "usr/bin", nil
+			}
+			return os.Readlink(path)
+		},
+	}
+
+	unboundCfg := cfg
+	unboundCfg.StateDir = filepath.Join(canonTmp, "state-unbound")
+	unboundCfg.Sandbox = config.SandboxConfig{
+		Enabled:      true,
+		Fallback:     "fail",
+		PiModelsPath: modelsPath,
+	}
+	unboundCfg.Roles = map[string]config.RoleConfig{
+		"custom": {Backend: "pi", Binary: treePi, MaxHeapMB: 128, TimeoutS: 30},
+	}
+	unboundMgr, err := NewManager(Options{
+		Config:         unboundCfg,
+		Guard:          &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		SandboxPlanner: fakePlanner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unboundMgr.Close() })
+	if _, err := unboundMgr.Spawn(context.Background(), SpawnRequest{Role: "custom", Workdir: canonWork, Prompt: "hello"}); !errors.Is(err, sandbox.ErrSandboxUnavailable) || !strings.Contains(err.Error(), "sandbox.read_only_binds") {
+		t.Fatalf("expected ErrSandboxUnavailable mentioning sandbox.read_only_binds for unbound custom binary, got %v", err)
+	}
+
+	boundCfg := unboundCfg
+	boundCfg.StateDir = filepath.Join(canonTmp, "state-bound")
+	boundCfg.Sandbox.ReadOnlyBinds = []string{piTree}
+	var inspectedStageDir string
+	boundMgr, err := NewManager(Options{
+		Config:         boundCfg,
+		Guard:          &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		SandboxPlanner: fakePlanner,
+		WrapCommand: func(_ context.Context, spec LaunchSpec) (LaunchSpec, func() error, error) {
+			stageDir := filepath.Join(spec.RunDir, "stage")
+			inspectedStageDir = stageDir
+			hasSeq := func(seq ...string) bool {
+				for i := 0; i <= len(spec.Argv)-len(seq); i++ {
+					if slices.Equal(spec.Argv[i:i+len(seq)], seq) {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasSeq("--ro-bind", piTree, piTree) {
+				return LaunchSpec{}, nil, fmt.Errorf("missing piTree ro-bind in %v", spec.Argv)
+			}
+			if !hasSeq("--ro-bind", stageDir, sandbox.ContainerAgentDir) {
+				return LaunchSpec{}, nil, fmt.Errorf("missing stage ro-bind in %v", spec.Argv)
+			}
+			if !hasSeq("--", treePi) {
+				return LaunchSpec{}, nil, fmt.Errorf("missing custom binary inner argv in %v", spec.Argv)
+			}
+			modelsFile := filepath.Join(stageDir, "models.json")
+			fi, serr := os.Stat(modelsFile)
+			if serr != nil || fi.Mode().Perm() != 0o600 {
+				return LaunchSpec{}, nil, fmt.Errorf("staged models.json stat=%v err=%v", fi, serr)
+			}
+			got, rerr := os.ReadFile(modelsFile)
+			if rerr != nil || string(got) != modelsJSON {
+				return LaunchSpec{}, nil, fmt.Errorf("staged models.json=%q err=%v", string(got), rerr)
+			}
+			spec.Argv = []string{treePi}
+			return spec, func() error { return nil }, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = boundMgr.Close() })
+	boundSnap, err := boundMgr.RunSync(context.Background(), SpawnRequest{Role: "custom", Workdir: canonWork, Prompt: "hello"})
+	if err != nil {
+		t.Fatalf("bound RunSync() error = %v", err)
+	}
+	if boundSnap.State != StateCompleted {
+		t.Fatalf("bound State = %q, want completed (error=%q)", boundSnap.State, boundSnap.Error)
+	}
+	if inspectedStageDir == "" {
+		t.Fatal("WrapCommand did not run")
+	}
+	if _, err := os.Stat(inspectedStageDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stage dir %q still exists after teardown: err=%v", inspectedStageDir, err)
 	}
 }
 
