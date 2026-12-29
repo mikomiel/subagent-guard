@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ from pathlib import Path
 
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$", re.ASCII)
 PACKAGE_NAME = "subagent-guard-pi"
+IGNORED_TREE_NAMES = frozenset({"node_modules", "__pycache__", ".DS_Store"})
 REQUIRED_MEMBERS = frozenset({
     "package/package.json",
     "package/LICENSE",
@@ -23,12 +25,39 @@ REQUIRED_MEMBERS = frozenset({
 })
 
 
+def assert_no_symlinks(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"source contains unsupported symlink: {path}")
+    if not path.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            if name in IGNORED_TREE_NAMES:
+                continue
+            candidate = base / name
+            if candidate.is_symlink():
+                raise ValueError(f"source contains unsupported symlink: {candidate}")
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            if name in IGNORED_TREE_NAMES:
+                continue
+            candidate = base / name
+            if candidate.is_symlink():
+                raise ValueError(f"source contains unsupported symlink: {candidate}")
+
+
 def copy_tree_no_junk(src: Path, dst: Path) -> None:
+    assert_no_symlinks(src)
     shutil.copytree(
         src,
         dst,
+        symlinks=True,
         ignore=shutil.ignore_patterns("node_modules", "__pycache__", ".DS_Store"),
     )
+    assert_no_symlinks(dst)
 
 
 def verify_tarball(archive: Path, expected_version: str) -> None:
@@ -48,6 +77,8 @@ def verify_tarball(archive: Path, expected_version: str) -> None:
         missing = sorted(REQUIRED_MEMBERS - names)
         if missing:
             raise ValueError(f"archive missing required files: {', '.join(missing)}")
+        if not any(m.isfile() and m.name.startswith("package/lib/") for m in members):
+            raise ValueError("archive missing required package/lib/ modules")
 
         pkg_file = tar.extractfile("package/package.json")
         if pkg_file is None:
@@ -67,8 +98,12 @@ def pack_pi(repo_root: Path, version: str, output_dir: Path) -> Path:
 
     pi_dir = repo_root / "integrations" / "pi"
     license_file = repo_root / "LICENSE"
+    if pi_dir.is_symlink():
+        raise ValueError(f"source contains unsupported symlink: {pi_dir}")
     if not pi_dir.is_dir():
         raise FileNotFoundError(f"missing Pi package directory: {pi_dir}")
+    if license_file.is_symlink():
+        raise ValueError(f"source contains unsupported symlink: {license_file}")
     if not license_file.is_file():
         raise FileNotFoundError(f"missing root LICENSE: {license_file}")
 
@@ -81,10 +116,19 @@ def pack_pi(repo_root: Path, version: str, output_dir: Path) -> Path:
         stage = Path(temp) / "pi"
         stage.mkdir()
         for filename in ("package.json", "README.md"):
-            shutil.copy2(pi_dir / filename, stage / filename)
+            src_file = pi_dir / filename
+            if src_file.is_symlink():
+                raise ValueError(f"source contains unsupported symlink: {src_file}")
+            shutil.copy2(src_file, stage / filename, follow_symlinks=False)
         for dirname in ("extensions", "skills"):
             copy_tree_no_junk(pi_dir / dirname, stage / dirname)
-        shutil.copy2(license_file, stage / "LICENSE")
+        lib_dir = pi_dir / "lib"
+        if lib_dir.is_symlink():
+            raise ValueError(f"source contains unsupported symlink: {lib_dir}")
+        if lib_dir.is_dir():
+            copy_tree_no_junk(lib_dir, stage / "lib")
+        shutil.copy2(license_file, stage / "LICENSE", follow_symlinks=False)
+        assert_no_symlinks(stage)
 
         manifest_path = stage / "package.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

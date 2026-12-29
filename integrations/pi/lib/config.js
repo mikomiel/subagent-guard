@@ -1,0 +1,315 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const MAX_CONFIG_BYTES = 1 << 20;
+export const DEFAULT_MAX_CONCURRENT = 3;
+export const DEFAULT_TIMEOUT_S = 300;
+export const DEFAULT_VERSION_TIMEOUT_MS = 5000;
+
+const ROLE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const TOOL_NAME_RE = /^[a-zA-Z0-9_.-]+$/;
+
+export const PRIVILEGED_OVERRIDE_KEYS = new Set([
+  "config",
+  "config_path",
+  "configPath",
+  "binary",
+  "binary_path",
+  "binaryPath",
+  "command",
+  "argv",
+  "bwrap",
+  "bwrap_path",
+  "bwrapPath",
+  "sandbox",
+  "hooks",
+  "pre_start",
+  "post_exit",
+  "state_dir",
+  "stateDir",
+  "env",
+  "env_allowlist",
+  "envAllowlist",
+]);
+
+function trimNonEmpty(value) {
+  if (typeof value !== "string") return "";
+  return value.trim();
+}
+
+function assertNoNul(label, value) {
+  if (value.includes("\0")) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: ${label} must not contain NUL bytes`);
+  }
+}
+
+export function defaultStateDir() {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  return path.join(os.tmpdir(), `subagent-guard-${uid}`);
+}
+
+export function resolveBinaryPath(options = {}, env = process.env) {
+  const raw =
+    trimNonEmpty(options.binaryPath) ||
+    trimNonEmpty(env?.SUBAGENT_GUARD_BIN) ||
+    "subagent-guard";
+  assertNoNul("binaryPath", raw);
+  return raw;
+}
+
+export function resolveConfigPath(options = {}, cwd = process.cwd(), env = process.env, homedir = os.homedir()) {
+  const explicitOption = trimNonEmpty(options.configPath);
+  if (explicitOption) {
+    assertNoNul("configPath", explicitOption);
+    return path.resolve(cwd, explicitOption);
+  }
+
+  const explicitEnv = trimNonEmpty(env?.SUBAGENT_GUARD_CONFIG);
+  if (explicitEnv) {
+    assertNoNul("SUBAGENT_GUARD_CONFIG", explicitEnv);
+    return path.resolve(cwd, explicitEnv);
+  }
+
+  const userConfig = path.join(homedir, ".config", "subagent-guard", "config.json");
+  if (fs.existsSync(userConfig)) {
+    return userConfig;
+  }
+
+  throw new Error(
+    "SUBAGENT_CONFIG_ERROR: no operator config found (checked SUBAGENT_GUARD_CONFIG and ~/.config/subagent-guard/config.json; workspace .pi/ configs are never auto-loaded)",
+  );
+}
+
+export function resolveGuardStateDir(options = {}, cwd = process.cwd(), env = process.env, homedir = os.homedir()) {
+  let configPath;
+  try {
+    configPath = resolveConfigPath(options, cwd, env, homedir);
+  } catch {
+    return defaultStateDir();
+  }
+  try {
+    const stat = fs.statSync(configPath);
+    if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) {
+      return defaultStateDir();
+    }
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.state_dir === "string" &&
+      parsed.state_dir.trim() &&
+      !parsed.state_dir.includes("\0")
+    ) {
+      return path.isAbsolute(parsed.state_dir)
+        ? path.normalize(parsed.state_dir)
+        : path.resolve(cwd, parsed.state_dir);
+    }
+  } catch {
+    // Fall back to default state_dir when host config cannot be read.
+  }
+  return defaultStateDir();
+}
+
+function parseOptionalInt(field, raw, fallback, minVal, maxVal) {
+  if (raw === undefined) return fallback;
+  if (raw === null || typeof raw !== "number" || !Number.isInteger(raw)) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: ${field} must be an integer`);
+  }
+  if (raw < 0) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: ${field} must not be negative`);
+  }
+  if (raw === 0) return fallback;
+  if (raw < minVal || (maxVal > 0 && raw > maxVal)) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: ${field} must be between ${minVal} and ${maxVal}`);
+  }
+  return raw;
+}
+
+export function loadOperatorConfig(configPath, cwd = process.cwd()) {
+  assertNoNul("configPath", configPath);
+
+  let stat;
+  try {
+    stat = fs.statSync(configPath);
+  } catch (err) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: cannot access operator config: ${err?.code || err?.message}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error("SUBAGENT_CONFIG_ERROR: operator config path is not a regular file");
+  }
+  if (stat.size > MAX_CONFIG_BYTES) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: operator config exceeds ${MAX_CONFIG_BYTES} bytes`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } catch (err) {
+    throw new Error(`SUBAGENT_CONFIG_ERROR: invalid JSON in operator config: ${err?.message}`);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("SUBAGENT_CONFIG_ERROR: operator config must be a JSON object");
+  }
+
+  const maxConcurrent = parseOptionalInt(
+    "max_concurrent",
+    parsed.max_concurrent,
+    DEFAULT_MAX_CONCURRENT,
+    1,
+    64,
+  );
+
+  let stateDir = defaultStateDir();
+  if (parsed.state_dir !== undefined) {
+    if (typeof parsed.state_dir !== "string" || !parsed.state_dir.trim()) {
+      throw new Error("SUBAGENT_CONFIG_ERROR: state_dir must be a non-empty string");
+    }
+    assertNoNul("state_dir", parsed.state_dir);
+    stateDir = path.isAbsolute(parsed.state_dir)
+      ? path.normalize(parsed.state_dir)
+      : path.resolve(cwd, parsed.state_dir);
+  }
+
+  if (!parsed.roles || typeof parsed.roles !== "object" || Array.isArray(parsed.roles)) {
+    throw new Error("SUBAGENT_CONFIG_ERROR: roles must be a non-empty object");
+  }
+
+  const roleEntries = Object.entries(parsed.roles);
+  if (roleEntries.length === 0) {
+    throw new Error("SUBAGENT_CONFIG_ERROR: roles must contain at least one role");
+  }
+
+  const roles = new Map();
+  for (const [name, rawRole] of roleEntries) {
+    if (!ROLE_NAME_RE.test(name)) {
+      throw new Error(`SUBAGENT_CONFIG_ERROR: invalid role name ${JSON.stringify(name)}`);
+    }
+    if (!rawRole || typeof rawRole !== "object" || Array.isArray(rawRole)) {
+      throw new Error(`SUBAGENT_CONFIG_ERROR: role ${JSON.stringify(name)} must be an object`);
+    }
+
+    let readonly = false;
+    if (rawRole.readonly !== undefined) {
+      if (typeof rawRole.readonly !== "boolean") {
+        throw new Error(`SUBAGENT_CONFIG_ERROR: roles.${name}.readonly must be a boolean`);
+      }
+      readonly = rawRole.readonly;
+    }
+
+    const tools = [];
+    if (rawRole.tools !== undefined) {
+      if (!Array.isArray(rawRole.tools)) {
+        throw new Error(`SUBAGENT_CONFIG_ERROR: roles.${name}.tools must be an array`);
+      }
+      for (const tool of rawRole.tools) {
+        if (typeof tool !== "string" || !TOOL_NAME_RE.test(tool)) {
+          throw new Error(`SUBAGENT_CONFIG_ERROR: roles.${name}.tools contains invalid tool name`);
+        }
+        tools.push(tool);
+      }
+    }
+
+    const timeoutS = parseOptionalInt(
+      `roles.${name}.timeout_s`,
+      rawRole.timeout_s,
+      DEFAULT_TIMEOUT_S,
+      1,
+      86400,
+    );
+
+    roles.set(
+      name,
+      Object.freeze({
+        name,
+        readonly,
+        tools: Object.freeze(tools),
+        timeout_s: timeoutS,
+      }),
+    );
+  }
+
+  return Object.freeze({
+    configPath,
+    maxConcurrent,
+    stateDir,
+    roles,
+  });
+}
+
+export function summarizeRoles(config) {
+  return Array.from(config.roles.values())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((role) => ({
+      name: role.name,
+      readonly: role.readonly,
+      tools: [...role.tools],
+      timeout_s: role.timeout_s,
+    }));
+}
+
+export function verifyBinary(binaryPath, timeoutMs = DEFAULT_VERSION_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      binaryPath,
+      ["--version"],
+      {
+        timeout: timeoutMs,
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = trimNonEmpty(stderr) || err.code || err.message;
+          reject(new Error(`SUBAGENT_BINARY_ERROR: failed to execute subagent-guard --version: ${detail}`));
+          return;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(String(stdout).trim());
+        } catch {
+          reject(new Error("SUBAGENT_BINARY_ERROR: subagent-guard --version did not return valid JSON"));
+          return;
+        }
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          typeof parsed.version !== "string" ||
+          !parsed.version.trim() ||
+          (parsed.name !== undefined && parsed.name !== "subagent-guard")
+        ) {
+          reject(new Error("SUBAGENT_BINARY_ERROR: unexpected subagent-guard --version response"));
+          return;
+        }
+        resolve({
+          name: parsed.name || "subagent-guard",
+          version: parsed.version.trim(),
+        });
+      },
+    );
+  });
+}
+
+export function validateToolArgs(params, allowedKeys) {
+  if (params === undefined || params === null) {
+    return {};
+  }
+  if (typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("SUBAGENT_INVALID_ARGUMENTS: tool parameters must be a JSON object");
+  }
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(params)) {
+    if (PRIVILEGED_OVERRIDE_KEYS.has(key)) {
+      throw new Error(
+        `SUBAGENT_INVALID_ARGUMENTS: ${key} is operator-owned and cannot be set by tool arguments`,
+      );
+    }
+    if (!allowed.has(key)) {
+      throw new Error(`SUBAGENT_INVALID_ARGUMENTS: unknown parameter ${JSON.stringify(key)}`);
+    }
+  }
+  return params;
+}
