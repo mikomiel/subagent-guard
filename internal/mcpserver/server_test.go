@@ -207,12 +207,31 @@ func TestMCPFanOutWaitContinueStopAndSeparation(t *testing.T) {
 	foundFast := false
 	for _, r := range anyEnv.Runs {
 		if r.RunID == s1Env.RunID && r.State == runner.StateCompleted && r.WorkerOutput.FinalReply == "scout reply" &&
-			r.WorkerOutput.Untrusted && r.SupervisorEvidence.ExitState == procgroup.ExitProven {
+			r.WorkerOutput.Turns == 1 && r.WorkerOutput.Untrusted && r.SupervisorEvidence.ExitState == procgroup.ExitProven {
 			foundFast = true
 		}
 	}
 	if !foundFast {
 		t.Fatalf("wait any did not include completed scout1 with separated envelope: %+v", anyEnv.Runs)
+	}
+	// Verify turns, last_tool, and usage live strictly under worker_output, not supervisor_evidence.
+	var rawWait map[string]any
+	if err := jsonv2.Unmarshal([]byte(callText(anyRes)), &rawWait); err != nil {
+		t.Fatalf("unmarshal raw wait: %v", err)
+	}
+	for _, item := range rawWait["runs"].([]any) {
+		ev := item.(map[string]any)["supervisor_evidence"].(map[string]any)
+		for _, forbidden := range []string{"turns", "last_tool", "usage"} {
+			if _, exists := ev[forbidden]; exists {
+				t.Fatalf("supervisor_evidence must not include untrusted worker field %q: %v", forbidden, ev)
+			}
+		}
+		wo := item.(map[string]any)["worker_output"].(map[string]any)
+		for _, required := range []string{"turns", "last_tool", "usage", "untrusted"} {
+			if _, exists := wo[required]; !exists {
+				t.Fatalf("worker_output missing field %q: %v", required, wo)
+			}
+		}
 	}
 
 	// subagent_wait timeout_ms returns timed_out=true with IsError=false.
@@ -398,12 +417,18 @@ func (panickingService) Status(string) (runner.JobSnapshot, error) {
 }
 func (panickingService) List() ([]runner.JobSnapshot, error) { return []runner.JobSnapshot{}, nil }
 func (panickingService) Wait(context.Context, string) (runner.JobSnapshot, error) {
-	return runner.JobSnapshot{}, nil
+	panic("synthetic wait boom")
 }
 func (panickingService) Stop(string) (runner.JobSnapshot, error) { return runner.JobSnapshot{}, nil }
 func (panickingService) Roles() map[string]config.RoleConfig     { return map[string]config.RoleConfig{} }
 
-func TestMCPPanicRecoveryKeepsSessionAlive(t *testing.T) {
+type staleService struct{ panickingService }
+
+func (staleService) Wait(_ context.Context, id string) (runner.JobSnapshot, error) {
+	return runner.JobSnapshot{RunID: id, State: runner.StateRunning, ChangedPaths: []string{}}, runner.ErrRunNotLive
+}
+
+func TestMCPPanicRecoveryAndStaleWait(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
@@ -420,12 +445,34 @@ func TestMCPPanicRecoveryKeepsSessionAlive(t *testing.T) {
 		t.Fatalf("expected panic logged to stderr, got %q", stderr.String())
 	}
 
-	// Session remains usable after panic recovery.
+	// Panic inside waitForRuns goroutine must also recover and keep the session alive.
+	waitRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "subagent_wait",
+		Arguments: map[string]any{"run_id": "abc123", "timeout_ms": 1000},
+	})
+	if err != nil || !waitRes.IsError || !strings.Contains(callText(waitRes), "INTERNAL_ERROR") {
+		t.Fatalf("expected recovered wait INTERNAL_ERROR, err=%v isErr=%t text=%s", err, waitRes.IsError, callText(waitRes))
+	}
+	if !strings.Contains(stderr.String(), "mcp wait goroutine panic") {
+		t.Fatalf("expected wait panic logged to stderr, got %q", stderr.String())
+	}
+
+	// Session remains usable after both panics.
 	okRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "subagent_status",
 		Arguments: map[string]any{"run_id": "abc123"},
 	})
 	if err != nil || okRes.IsError {
 		t.Fatalf("session dead after panic recovery: err=%v text=%s", err, callText(okRes))
+	}
+
+	// Stale on-disk running run fails closed with RUN_NOT_LIVE.
+	staleSession := connectInMemory(t, staleService{}, &stderr)
+	staleRes, err := staleSession.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "subagent_wait",
+		Arguments: map[string]any{"run_id": "stale123", "timeout_ms": 1000},
+	})
+	if err != nil || !staleRes.IsError || !strings.Contains(callText(staleRes), "RUN_NOT_LIVE") {
+		t.Fatalf("expected RUN_NOT_LIVE, err=%v isErr=%t text=%s", err, staleRes.IsError, callText(staleRes))
 	}
 }

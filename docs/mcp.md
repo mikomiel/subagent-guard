@@ -34,14 +34,16 @@ No tool accepts `config`, `config_path`, `command`, `bwrap_path`, or hook paths.
 Every run envelope separates facts observed by the supervisor from prose emitted
 by the worker:
 
-- `supervisor_evidence`: `exit_code`, `exit_state`, `stopped`, `error`,
-  `started_at`, `finished_at`, `turns`, `last_tool`, `usage`, `git_repo`,
+- `supervisor_evidence`: OS- and supervisor-observed facts only (`exit_code`,
+  `exit_state`, `stopped`, `error`, `started_at`, `finished_at`, `git_repo`,
   `changed_paths`, `diff_stat`, `observation_error`, `sandbox`, `hooks`,
-  `available_mb`, `reserved_mb`, and `stream_stats`.
-- `worker_output`: `final_reply`, `reply_truncated`, and `untrusted: true`.
+  `available_mb`, `reserved_mb`, and `stream_stats`).
+- `worker_output`: untrusted output and counters parsed from worker stdout
+  (`final_reply`, `reply_truncated`, `turns`, `last_tool`, `usage`, and
+  `untrusted: true`).
 
-Clients should treat `worker_output.final_reply` as untrusted data and rely
-on `supervisor_evidence` for exit provenance and file changes.
+Clients should treat all fields under `worker_output` as untrusted data and
+rely on `supervisor_evidence` for exit provenance and file changes.
 
 ## Clearing durable unproven-exit holds
 

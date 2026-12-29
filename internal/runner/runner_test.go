@@ -1021,6 +1021,25 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 	if _, err := holdMgr.Spawn(context.Background(), SpawnRequest{Role: "esc", Workdir: holdWork}); !errors.Is(err, sandbox.ErrWriterLockHeld) {
 		t.Fatalf("expected writer lock still held after unproven exit, got %v", err)
 	}
+	// Same-Manager ClearHeld releases both held flock and durable .held.json so same Manager admits again.
+	if err := holdMgr.ClearHeld(holdWork); err != nil {
+		t.Fatalf("same-Manager ClearHeld() error = %v", err)
+	}
+	sameSnap, sameErr := holdMgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: holdWork})
+	if sameErr != nil || sameSnap.State != StateCompleted {
+		t.Fatalf("expected same Manager writer after ClearHeld to succeed: err=%v snap=%+v", sameErr, sameSnap)
+	}
+	// Write a fresh unproven hold (with a clean pidFile), close holdMgr, and verify fresh Manager still refuses writes.
+	if raw, err := os.ReadFile(pidFile); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	_ = os.Remove(pidFile)
+	usnap2, _ := holdMgr.RunSync(context.Background(), SpawnRequest{Role: "esc", Workdir: holdWork})
+	if usnap2.ExitState != procgroup.ExitUnproven {
+		t.Fatalf("expected second unproven exit, got %+v", usnap2)
+	}
 	if err := holdMgr.Close(); err != nil {
 		t.Fatalf("holdMgr.Close() error = %v", err)
 	}
@@ -1094,11 +1113,46 @@ func TestManagerClearHeldAndRoles(t *testing.T) {
 	if err := mgr.ClearHeld(workDir); !errors.Is(err, sandbox.ErrWriterLockHeld) {
 		t.Fatalf("ClearHeld while live writer active: err=%v, want ErrWriterLockHeld", err)
 	}
+	// Fresh second Manager must also refuse ClearHeld via OS flock check.
+	mgr2, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr2.Close() })
+	if err := mgr2.ClearHeld(workDir); !errors.Is(err, sandbox.ErrWriterLockHeld) {
+		t.Fatalf("cross-Manager ClearHeld while live writer active: err=%v, want ErrWriterLockHeld", err)
+	}
 	if _, err := mgr.Stop(active.RunID); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.ClearHeld(workDir); err != nil {
 		t.Fatalf("ClearHeld after stop error = %v", err)
+	}
+
+	// Wait on stale on-disk running run must return ErrRunNotLive.
+	staleID := "fedcba9876543210fedcba98"
+	staleDir := filepath.Join(stateDir, "runs", staleID)
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMetaAtomic(filepath.Join(staleDir, "meta.json"), JobSnapshot{
+		RunID:        staleID,
+		Role:         "writer",
+		Backend:      "command",
+		Workdir:      workDir,
+		State:        StateRunning,
+		ExitCode:     -1,
+		ExitState:    procgroup.ExitUnproven,
+		ChangedPaths: []string{},
+		StartedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Wait(context.Background(), staleID); !errors.Is(err, ErrRunNotLive) {
+		t.Fatalf("Wait(stale running) error = %v, want ErrRunNotLive", err)
 	}
 }
 

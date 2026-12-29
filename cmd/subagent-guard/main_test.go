@@ -317,19 +317,27 @@ func TestUnlockAndMCPCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create a durable hold marker, then clear it via subagent-guard unlock.
-	locker := sandbox.NewWriterLocker()
-	handle, err := locker.Acquire(stateDir, workDir, false)
+	// Active cross-process flock must make subagent-guard unlock fail closed.
+	activeLocker := sandbox.NewWriterLocker()
+	activeHandle, err := activeLocker.Acquire(stateDir, workDir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handle.Hold("run-stuck"); err != nil {
-		t.Fatal(err)
-	}
-	if err := locker.Close(); err != nil {
-		t.Fatal(err)
-	}
 	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"unlock", "--config", cfgPath, "--workdir", workDir}, &out, &errBuf); code != 1 {
+		_ = activeHandle.Release()
+		_ = activeLocker.Close()
+		t.Fatalf("unlock during active flock = %d, want 1 (stderr=%q)", code, errBuf.String())
+	}
+	if err := activeHandle.Hold("run-stuck"); err != nil {
+		_ = activeLocker.Close()
+		t.Fatal(err)
+	}
+	if err := activeLocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
 	if code := run(context.Background(), []string{"unlock", "--config", cfgPath, "--workdir", workDir}, &out, &errBuf); code != 0 {
 		t.Fatalf("unlock = %d stderr=%q", code, errBuf.String())
 	}
