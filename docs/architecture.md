@@ -91,6 +91,12 @@ runs. When `sandbox.enabled` is true,
 Bubblewrap wraps the worker command first and `cgroup_memory_max` wraps the
 outer command. `WrapCommand` remains available for custom outer wrapping.
 
+`state: "stopped"` and `stopped: true` are reserved for explicit `Stop` or
+`Close` cancellation. When `timeout_s` expires first, `runner.Manager` settles
+`command`, `pi`, and `scout` runs as `state: "failed"` (or `"unproven"` if exit
+is unproven) with `stopped: false` and a timeout error wrapping
+`context.DeadlineExceeded`, even if a child traps `SIGTERM` and exits `0`.
+
 `runner.ObserveWorkspace` runs bounded read-only `git status --porcelain=v1 -z -uall`
 and `git diff --shortstat` commands before and after each run to record
 supervisor-observed `changed_paths` without trusting worker self-reports.
