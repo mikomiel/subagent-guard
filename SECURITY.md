@@ -13,10 +13,13 @@ Never send live credentials, private host names, or unsanitized logs.
   Linux user and mount namespaces. Hosts that disable unprivileged user
   namespaces or restrict `bwrap` must fail closed rather than falling back to
   unconfined execution.
-- **Fail-closed confinement:** Worker commands must run only inside the
-  configured allowlisted mount and environment boundary. Missing binaries,
-  invalid workspace locks, unreadable `/proc/meminfo`, or hook failures deny
-  execution instead of running degraded or unconfined.
+- **Fail-closed confinement:** Omitting the `sandbox` configuration block
+  defaults `sandbox.enabled` to `false` (unconfined for `command` and `pi`
+  backends). When the `sandbox` block is present, `sandbox.enabled` defaults to
+  `true` and Bubblewrap confinement fails closed: worker commands must run only
+  inside the configured allowlisted mount and environment boundary, and missing
+  binaries, invalid workspace locks, unreadable `/proc/meminfo`, or hook
+  failures deny execution instead of running degraded or unconfined.
 - **Generic hook trust model:** Configured `pre_start` and `post_exit` hooks
   execute on the supervisor host with the supervisor account's privileges. Only
   point hook settings at operator-reviewed executables, treat JSON on `stdin`
