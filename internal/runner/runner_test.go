@@ -477,6 +477,286 @@ func TestManagerObserveGitChangedPaths(t *testing.T) {
 	}
 }
 
+func TestObserveWorkspaceDisablesUntrustedGitCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not in PATH")
+	}
+	t.Parallel()
+
+	repo := t.TempDir()
+	home := t.TempDir()
+	markerDir := t.TempDir()
+	fsMarker := filepath.Join(markerDir, "fsmonitor-ran")
+	diffMarker := filepath.Join(markerDir, "diff-ran")
+	fsHook := filepath.Join(markerDir, "fsmonitor.sh")
+	diffHook := filepath.Join(markerDir, "diff.sh")
+	if err := os.WriteFile(fsHook, []byte("#!/bin/sh\ntouch "+fsMarker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diffHook, []byte("#!/bin/sh\ntouch "+diffMarker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "HOME="+home)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitPath, args...)
+		cmd.Dir = repo
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("init")
+	runGit("add", "tracked.txt")
+	runGit("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+	runGit("config", "core.fsmonitor", fsHook)
+	runGit("config", "diff.external", diffHook)
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	obs := ObserveWorkspace(context.Background(), repo)
+	if !obs.GitRepo || !reflect.DeepEqual(obs.ChangedPaths, []string{"tracked.txt"}) || obs.ObservationError != "" {
+		t.Fatalf("unexpected ObserveWorkspace result: %+v", obs)
+	}
+	for _, marker := range []string{fsMarker, diffMarker} {
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("untrusted git command ran (marker %s stat err=%v)", marker, err)
+		}
+	}
+}
+
+func TestManagerInvalidUTF8PersistsAndResumes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	cfg := config.Config{
+		MaxConcurrent:  1,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 128,
+		GracePeriodMS:  1000,
+		StateDir:       t.TempDir(),
+		Roles: map[string]config.RoleConfig{
+			"raw": {
+				Backend:   "command",
+				Command:   []string{"/bin/sh", "-c", `printf 'ok\377\376end\n'`},
+				MaxHeapMB: 64,
+				TimeoutS:  10,
+			},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	first, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "raw", Workdir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("RunSync error = %v", err)
+	}
+	if first.State != StateCompleted || !utf8.ValidString(first.FinalReply) || !strings.Contains(first.FinalReply, "\uFFFD") {
+		t.Fatalf("unexpected snapshot: %+v", first)
+	}
+	loaded, err := mgr.Status(first.RunID)
+	if err != nil || loaded.State != StateCompleted || !utf8.ValidString(loaded.FinalReply) {
+		t.Fatalf("Status() = %+v err=%v", loaded, err)
+	}
+	cont, err := mgr.Continue(context.Background(), ContinueRequest{ParentRunID: first.RunID})
+	if err != nil {
+		t.Fatalf("Continue() error = %v", err)
+	}
+	cont, err = mgr.Wait(context.Background(), cont.RunID)
+	if err != nil || cont.State != StateCompleted {
+		t.Fatalf("Wait(cont) = %+v err=%v", cont, err)
+	}
+}
+
+func TestManagerMetaWriteFailureSurfacesError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	cfg := config.Config{
+		MaxConcurrent:  1,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 1024,
+		GracePeriodMS:  1000,
+		StateDir:       t.TempDir(),
+		Roles: map[string]config.RoleConfig{
+			"ok": {
+				Backend:   "command",
+				Command:   []string{"/bin/sh", "-c", "true"},
+				MaxHeapMB: 64,
+				TimeoutS:  10,
+			},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		WrapCommand: func(_ context.Context, spec LaunchSpec) (LaunchSpec, func() error, error) {
+			return spec, func() error {
+				metaPath := filepath.Join(spec.RunDir, "meta.json")
+				if err := os.Remove(metaPath); err != nil {
+					return err
+				}
+				// Replacing meta.json with a directory makes os.Rename fail even as root.
+				return os.Mkdir(metaPath, 0o700)
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "persist metadata") {
+		t.Fatalf("RunSync error = %v, want persist metadata error", err)
+	}
+	if !strings.Contains(snap.Error, "persist metadata") {
+		t.Fatalf("snap.Error = %q, want persist metadata error", snap.Error)
+	}
+	statusSnap, statusErr := mgr.Status(snap.RunID)
+	if statusErr != nil || !strings.Contains(statusSnap.Error, "persist metadata") {
+		t.Fatalf("Status() = %+v err=%v, want persist metadata in Error", statusSnap, statusErr)
+	}
+}
+
+func TestManagerPostRunGitRemovalSurfacesObservationError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not in PATH")
+	}
+	t.Parallel()
+
+	repo := t.TempDir()
+	home := t.TempDir()
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "HOME="+home)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitPath, args...)
+		cmd.Dir = repo
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("init")
+	runGit("add", "file.txt")
+	runGit("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+
+	cfg := config.Config{
+		MaxConcurrent:  1,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 1024,
+		GracePeriodMS:  1000,
+		StateDir:       t.TempDir(),
+		Roles: map[string]config.RoleConfig{
+			"rmgit": {
+				Backend:   "command",
+				Command:   []string{"/bin/sh", "-c", "rm -rf .git"},
+				MaxHeapMB: 64,
+				TimeoutS:  10,
+			},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "rmgit", Workdir: repo})
+	if err != nil {
+		t.Fatalf("RunSync error = %v", err)
+	}
+	if !snap.GitRepo || snap.ObservationError == "" {
+		t.Fatalf("expected GitRepo=true and non-empty ObservationError, got %+v", snap)
+	}
+}
+
+func TestManagerStopStaleDiskRunAndWrapCleanupOnError(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	staleID := "0123456789abcdef01234567"
+	staleDir := filepath.Join(stateDir, "runs", staleID)
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleSnap := JobSnapshot{
+		RunID:        staleID,
+		Role:         "worker",
+		Backend:      "command",
+		Workdir:      t.TempDir(),
+		State:        StateRunning,
+		ExitCode:     -1,
+		ExitState:    procgroup.ExitUnproven,
+		ChangedPaths: []string{},
+		StartedAt:    time.Now().UTC(),
+	}
+	if err := writeMetaAtomic(filepath.Join(staleDir, "meta.json"), staleSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned := false
+	mgr, err := NewManager(Options{
+		Config: config.Config{
+			MaxConcurrent:  1,
+			MinAvailableMB: 64,
+			MaxOutputBytes: 1024,
+			GracePeriodMS:  500,
+			StateDir:       stateDir,
+			Roles: map[string]config.RoleConfig{
+				"worker": {Backend: "command", Command: []string{"/bin/true"}, MaxHeapMB: 64, TimeoutS: 10},
+			},
+		},
+		Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		WrapCommand: func(_ context.Context, spec LaunchSpec) (LaunchSpec, func() error, error) {
+			return spec, func() error {
+				cleaned = true
+				return nil
+			}, errors.New("wrap boom")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	if _, err := mgr.Stop(staleID); !errors.Is(err, ErrRunNotLive) {
+		t.Fatalf("Stop(stale running) error = %v, want ErrRunNotLive", err)
+	}
+	if _, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "worker", Workdir: t.TempDir()}); err == nil || !cleaned {
+		t.Fatalf("Spawn with failing WrapCommand: err=%v cleaned=%t", err, cleaned)
+	}
+}
+
 func FuzzStreamReducer(f *testing.F) {
 	f.Add([]byte(`{"type":"message_end","message":{"role":"assistant","content":"hi"}}` + "\n"))
 	f.Add([]byte(`{"type":"tool_execution_start","tool":"grep"}` + "\n"))

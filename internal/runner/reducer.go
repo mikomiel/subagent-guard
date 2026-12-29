@@ -166,10 +166,15 @@ func (r *StreamReducer) Summary() Summary {
 	defer r.mu.Unlock()
 
 	s := r.summary
+	s.LastTool = sanitizeUTF8(s.LastTool)
 	if !r.sawAssistant && len(r.plainBuf) > 0 {
-		reply, trunc := truncateUTF8(string(r.plainBuf), r.maxOutputBytes)
+		reply, trunc := truncateUTF8(sanitizeUTF8(string(r.plainBuf)), r.maxOutputBytes)
 		s.FinalReply = reply
 		s.ReplyTruncated = r.plainTrunc || trunc
+	} else if s.FinalReply != "" {
+		reply, trunc := truncateUTF8(sanitizeUTF8(s.FinalReply), r.maxOutputBytes)
+		s.FinalReply = reply
+		s.ReplyTruncated = s.ReplyTruncated || trunc
 	}
 	return s
 }
@@ -253,7 +258,7 @@ func (r *StreamReducer) processLineLocked(raw []byte) {
 	case "tool_execution_start":
 		for _, candidate := range []string{ev.ToolName, ev.Name, ev.Tool} {
 			if candidate != "" {
-				r.summary.LastTool = candidate
+				r.summary.LastTool = sanitizeUTF8(candidate)
 				break
 			}
 		}
@@ -267,7 +272,7 @@ func (r *StreamReducer) processLineLocked(raw []byte) {
 			r.summary.Turns++
 			r.turnCounted = true
 			if text, ok := extractAssistantText(ev.Message.Content); ok {
-				reply, trunc := truncateUTF8(text, r.maxOutputBytes)
+				reply, trunc := truncateUTF8(sanitizeUTF8(text), r.maxOutputBytes)
 				r.summary.FinalReply = reply
 				r.summary.ReplyTruncated = trunc
 				r.sawAssistant = true
@@ -367,6 +372,10 @@ func (r *StreamReducer) appendPlainLocked(line []byte) {
 		return
 	}
 	r.plainBuf = append(r.plainBuf, line...)
+}
+
+func sanitizeUTF8(s string) string {
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 func truncateUTF8(s string, maxBytes int) (string, bool) {

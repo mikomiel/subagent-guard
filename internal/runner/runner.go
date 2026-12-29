@@ -41,6 +41,8 @@ var (
 	ErrRunNotFound = errors.New("run not found")
 	// ErrRunNotResumable indicates a prior run is running or lacks proven exit.
 	ErrRunNotResumable = errors.New("run is not resumable")
+	// ErrRunNotLive indicates metadata says running but no live supervisor tracks it.
+	ErrRunNotLive = errors.New("run has no live supervisor process")
 
 	runIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
@@ -91,43 +93,53 @@ type ContinueRequest struct {
 
 // JobSnapshot is the JSON-serializable state of one worker run.
 type JobSnapshot struct {
-	RunID          string              `json:"run_id"`
-	ParentRunID    string              `json:"parent_run_id,omitempty"`
-	Role           string              `json:"role"`
-	Backend        string              `json:"backend"`
-	Workdir        string              `json:"workdir"`
-	State          string              `json:"state"`
-	ExitCode       int                 `json:"exit_code"`
-	ExitState      procgroup.ExitState `json:"exit_state"`
-	Stopped        bool                `json:"stopped"`
-	Error          string              `json:"error,omitempty"`
-	SessionPath    string              `json:"session_path"`
-	OutputPath     string              `json:"output_path"`
-	StderrPath     string              `json:"stderr_path"`
-	StartedAt      time.Time           `json:"started_at"`
-	FinishedAt     *time.Time          `json:"finished_at,omitempty"`
-	Turns          int                 `json:"turns"`
-	LastTool       string              `json:"last_tool"`
-	Usage          Usage               `json:"usage"`
-	FinalReply     string              `json:"final_reply"`
-	ReplyTruncated bool                `json:"reply_truncated"`
-	Lines          int64               `json:"lines"`
-	Bytes          int64               `json:"bytes"`
-	MalformedLines int64               `json:"malformed_lines"`
-	OversizedLines int64               `json:"oversized_lines"`
-	SpillBytes     int64               `json:"spill_bytes"`
-	SpillTruncated bool                `json:"spill_truncated"`
-	GitRepo        bool                `json:"git_repo"`
-	ChangedPaths   []string            `json:"changed_paths"`
-	DiffStat       string              `json:"diff_stat"`
-	AvailableMB    int                 `json:"available_mb"`
-	ReservedMB     int                 `json:"reserved_mb"`
+	RunID            string              `json:"run_id"`
+	ParentRunID      string              `json:"parent_run_id,omitempty"`
+	Role             string              `json:"role"`
+	Backend          string              `json:"backend"`
+	Workdir          string              `json:"workdir"`
+	State            string              `json:"state"`
+	ExitCode         int                 `json:"exit_code"`
+	ExitState        procgroup.ExitState `json:"exit_state"`
+	Stopped          bool                `json:"stopped"`
+	Error            string              `json:"error,omitempty"`
+	SessionPath      string              `json:"session_path"`
+	OutputPath       string              `json:"output_path"`
+	StderrPath       string              `json:"stderr_path"`
+	StartedAt        time.Time           `json:"started_at"`
+	FinishedAt       *time.Time          `json:"finished_at,omitempty"`
+	Turns            int                 `json:"turns"`
+	LastTool         string              `json:"last_tool"`
+	Usage            Usage               `json:"usage"`
+	FinalReply       string              `json:"final_reply"`
+	ReplyTruncated   bool                `json:"reply_truncated"`
+	Lines            int64               `json:"lines"`
+	Bytes            int64               `json:"bytes"`
+	MalformedLines   int64               `json:"malformed_lines"`
+	OversizedLines   int64               `json:"oversized_lines"`
+	SpillBytes       int64               `json:"spill_bytes"`
+	SpillTruncated   bool                `json:"spill_truncated"`
+	GitRepo          bool                `json:"git_repo"`
+	ChangedPaths     []string            `json:"changed_paths"`
+	DiffStat         string              `json:"diff_stat"`
+	ObservationError string              `json:"observation_error,omitzero"`
+	AvailableMB      int                 `json:"available_mb"`
+	ReservedMB       int                 `json:"reserved_mb"`
 }
 
 func (s *JobSnapshot) normalize() {
 	if s.ChangedPaths == nil {
 		s.ChangedPaths = []string{}
+	} else {
+		for i, p := range s.ChangedPaths {
+			s.ChangedPaths[i] = sanitizeUTF8(p)
+		}
 	}
+	s.LastTool = sanitizeUTF8(s.LastTool)
+	s.FinalReply = sanitizeUTF8(s.FinalReply)
+	s.Error = sanitizeUTF8(s.Error)
+	s.DiffStat = sanitizeUTF8(s.DiffStat)
+	s.ObservationError = sanitizeUTF8(s.ObservationError)
 }
 
 // BuildPiArgv builds the isolated Pi headless JSON argv for a configured role.
@@ -167,12 +179,13 @@ func BuildPiArgv(role config.RoleConfig, sessionPath, prompt string) []string {
 }
 
 type managedRun struct {
-	mu      sync.Mutex
-	snap    JobSnapshot
-	reducer *StreamReducer
-	cancel  context.CancelFunc
-	done    chan struct{}
-	active  bool
+	mu         sync.Mutex
+	snap       JobSnapshot
+	persistErr error
+	reducer    *StreamReducer
+	cancel     context.CancelFunc
+	done       chan struct{}
+	active     bool
 }
 
 // Manager supervises concurrent worker runs with memory and slot bounds.
@@ -381,6 +394,9 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	if m.opts.WrapCommand != nil {
 		spec, cleanup, err = m.opts.WrapCommand(ctx, spec)
 		if err != nil {
+			if cleanup != nil {
+				_ = cleanup()
+			}
 			_ = outFile.Close()
 			_ = errFile.Close()
 			return JobSnapshot{}, fmt.Errorf("wrap command: %w", err)
@@ -406,22 +422,23 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 
 	startedAt := m.now().UTC()
 	snap := JobSnapshot{
-		RunID:        runID,
-		ParentRunID:  parentRunID,
-		Role:         req.Role,
-		Backend:      role.Backend,
-		Workdir:      workdir,
-		State:        StateRunning,
-		ExitCode:     -1,
-		ExitState:    procgroup.ExitUnproven,
-		SessionPath:  sessionPath,
-		OutputPath:   outputPath,
-		StderrPath:   stderrPath,
-		StartedAt:    startedAt,
-		GitRepo:      baseline.GitRepo,
-		ChangedPaths: []string{},
-		AvailableMB:  availMB,
-		ReservedMB:   role.MaxHeapMB,
+		RunID:            runID,
+		ParentRunID:      parentRunID,
+		Role:             req.Role,
+		Backend:          role.Backend,
+		Workdir:          workdir,
+		State:            StateRunning,
+		ExitCode:         -1,
+		ExitState:        procgroup.ExitUnproven,
+		SessionPath:      sessionPath,
+		OutputPath:       outputPath,
+		StderrPath:       stderrPath,
+		StartedAt:        startedAt,
+		GitRepo:          baseline.GitRepo,
+		ChangedPaths:     []string{},
+		ObservationError: baseline.ObservationError,
+		AvailableMB:      availMB,
+		ReservedMB:       role.MaxHeapMB,
 	}
 
 	if err := writeMetaAtomic(filepath.Join(runDir, "meta.json"), snap); err != nil {
@@ -516,18 +533,30 @@ func (m *Manager) execute(
 		mr.snap.ExitCode = res.ExitCode
 		mr.snap.ExitState = res.ExitState
 		mr.snap.Stopped = res.Stopped
-		mr.snap.Error = errText
+		mr.snap.Error = sanitizeUTF8(errText)
 		mr.snap.FinishedAt = &finishedAt
 		applySummary(&mr.snap, sum)
 		mr.snap.GitRepo = diff.GitRepo
 		mr.snap.ChangedPaths = diff.ChangedPaths
 		mr.snap.DiffStat = diff.DiffStat
+		mr.snap.ObservationError = diff.ObservationError
 		mr.snap.normalize()
 		finalSnap := mr.snap
-		mr.active = false
 		mr.mu.Unlock()
 
-		_ = writeMetaAtomic(filepath.Join(spec.RunDir, "meta.json"), finalSnap)
+		metaErr := writeMetaAtomic(filepath.Join(spec.RunDir, "meta.json"), finalSnap)
+		mr.mu.Lock()
+		if metaErr != nil {
+			metaMsg := sanitizeUTF8("persist metadata: " + metaErr.Error())
+			if mr.snap.Error != "" {
+				mr.snap.Error += "; " + metaMsg
+			} else {
+				mr.snap.Error = metaMsg
+			}
+			mr.persistErr = fmt.Errorf("persist metadata: %w", metaErr)
+		}
+		mr.active = false
+		mr.mu.Unlock()
 	}()
 
 	cmd := exec.CommandContext(runCtx, spec.Argv[0], spec.Argv[1:]...)
@@ -687,7 +716,7 @@ func (m *Manager) Wait(ctx context.Context, runID string) (JobSnapshot, error) {
 	}
 	select {
 	case <-mr.done:
-		return mr.snapshot(), nil
+		return mr.snapshot(), mr.persistFailure()
 	case <-ctx.Done():
 		return mr.snapshot(), ctx.Err()
 	}
@@ -702,11 +731,18 @@ func (m *Manager) Stop(runID string) (JobSnapshot, error) {
 	mr, ok := m.runs[runID]
 	m.mu.Unlock()
 	if !ok {
-		return m.loadMeta(runID)
+		snap, err := m.loadMeta(runID)
+		if err != nil {
+			return JobSnapshot{}, err
+		}
+		if snap.State == StateRunning {
+			return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
+		}
+		return snap, nil
 	}
 	mr.cancel()
 	<-mr.done
-	return mr.snapshot(), nil
+	return mr.snapshot(), mr.persistFailure()
 }
 
 // Close cancels all active runs and waits for their goroutines to exit.
@@ -723,6 +759,12 @@ func (m *Manager) Close() error {
 	}
 	m.wg.Wait()
 	return nil
+}
+
+func (mr *managedRun) persistFailure() error {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	return mr.persistErr
 }
 
 func (mr *managedRun) snapshot() JobSnapshot {

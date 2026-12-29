@@ -7,6 +7,7 @@ package procgroup
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -134,6 +135,9 @@ func Run(cmd *exec.Cmd, grace time.Duration) (Result, error) {
 
 	if err := cmd.Start(); err != nil {
 		closePipes()
+		if cmd.Process == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return Result{Stopped: true, ExitCode: -1, ExitState: ExitProven}, err
+		}
 		return Result{ExitCode: -1, ExitState: ExitUnproven}, err
 	}
 	for _, p := range pipes {
