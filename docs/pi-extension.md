@@ -15,7 +15,7 @@ The extension stays intentionally thin:
 - **Operator-only configuration:** The extension reads operator configuration
   strictly from host-owned locations and refuses privileged override parameters
   (`config_path`, `binary_path`, `command`, `bwrap_path`, `hooks`, `state_dir`,
-  `env_allowlist`, etc.) in every tool call.
+  `env_allowlist`, `pi_models_path`, etc.) in every tool call.
 - **Evidence separation:** Every status snapshot and completion wakeup separates
   strictly supervisor-observed OS/filesystem evidence (`state`, `exit_code`,
   `exit_state`, `stopped`, `changed_paths`, `diff_stat`, `sandbox`, `hooks`,

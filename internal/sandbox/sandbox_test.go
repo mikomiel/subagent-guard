@@ -455,6 +455,116 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	}
 }
 
+func TestStageRoleConfigWithModels(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	modelsPath := filepath.Join(tmp, "models.json")
+	modelsJSON := `{"providers":{"example":{"baseUrl":"https://api.example.test/v1"}}}` + "\n"
+	if err := os.WriteFile(modelsPath, []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parentOK := filepath.Join(tmp, "ok")
+	if err := os.Mkdir(parentOK, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stageDir, cleanup, err := StageRoleConfigWithModels(parentOK, "coder", config.RoleConfig{
+		Backend:   "pi",
+		Binary:    "/usr/local/share/pi/bin/pi",
+		MaxHeapMB: 256,
+		TimeoutS:  60,
+	}, modelsPath)
+	if err != nil {
+		t.Fatalf("StageRoleConfigWithModels() error = %v", err)
+	}
+	roleBytes, err := os.ReadFile(filepath.Join(stageDir, "role.json"))
+	if err != nil || !strings.Contains(string(roleBytes), `"binary":"/usr/local/share/pi/bin/pi"`) {
+		t.Fatalf("role.json missing binary field: %q err=%v", string(roleBytes), err)
+	}
+	fi, err := os.Stat(filepath.Join(stageDir, "models.json"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("models.json mode = %v err=%v, want 0600", fi.Mode().Perm(), err)
+	}
+	gotModels, err := os.ReadFile(filepath.Join(stageDir, "models.json"))
+	if err != nil || string(gotModels) != modelsJSON {
+		t.Fatalf("models.json = %q err=%v, want %q", string(gotModels), err, modelsJSON)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stageDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stage dir still exists after cleanup: %v", err)
+	}
+
+	// Non-pi roles do not stage models.json.
+	parentCmd := filepath.Join(tmp, "cmd")
+	if err := os.Mkdir(parentCmd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmdStage, cmdCleanup, err := StageRoleConfigWithModels(parentCmd, "cmd", config.RoleConfig{
+		Backend:   "command",
+		Command:   []string{"/bin/true"},
+		MaxHeapMB: 128,
+		TimeoutS:  30,
+	}, modelsPath)
+	if err != nil {
+		t.Fatalf("command StageRoleConfigWithModels() error = %v", err)
+	}
+	defer func() { _ = cmdCleanup() }()
+	if _, err := os.Stat(filepath.Join(cmdStage, "models.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no models.json for command backend, got err=%v", err)
+	}
+
+	symlinkPath := filepath.Join(tmp, "models-link.json")
+	if err := os.Symlink(modelsPath, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(tmp, "models-dir")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oversizedPath := filepath.Join(tmp, "models-big.json")
+	if err := os.WriteFile(oversizedPath, []byte(`{"x":"`+strings.Repeat("a", config.MaxConfigBytes)+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badJSONPath := filepath.Join(tmp, "models-bad.json")
+	if err := os.WriteFile(badJSONPath, []byte(`{invalid`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	arrayJSONPath := filepath.Join(tmp, "models-array.json")
+	if err := os.WriteFile(arrayJSONPath, []byte(`[]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"missing", filepath.Join(tmp, "missing.json"), "lstat pi_models_path"},
+		{"symlink", symlinkPath, "must not be a symlink"},
+		{"directory", dirPath, "must be a regular file"},
+		{"oversized", oversizedPath, "exceeds maximum size"},
+		{"invalid json", badJSONPath, "decode pi_models_path"},
+		{"non-object json", arrayJSONPath, "JSON object"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := filepath.Join(tmp, "fail-"+strings.ReplaceAll(tc.name, " ", "-"))
+			if err := os.Mkdir(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := StageRoleConfigWithModels(parent, "coder", config.RoleConfig{Backend: "pi"}, tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err=%v, want substring %q", tc.name, err, tc.want)
+			}
+			if _, err := os.Stat(filepath.Join(parent, "stage")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: stage dir was not cleaned up on failure: err=%v", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestPlannerGitPointerSecurityAndInWorkdirOverlay(t *testing.T) {
 	t.Parallel()
 

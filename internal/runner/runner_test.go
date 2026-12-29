@@ -61,6 +61,11 @@ func TestBuildPiArgv(t *testing.T) {
 	if gotDash[len(gotDash)-2] != "--" || gotDash[len(gotDash)-1] != "--evil" {
 		t.Fatalf("leading dash prompt not guarded: %#v", gotDash)
 	}
+
+	gotCustom := BuildPiArgv(config.RoleConfig{Backend: "pi", Binary: "/usr/local/share/pi/bin/pi"}, "/tmp/s.jsonl", "hi")
+	if gotCustom[0] != "/usr/local/share/pi/bin/pi" {
+		t.Fatalf("BuildPiArgv custom binary = %q, want /usr/local/share/pi/bin/pi", gotCustom[0])
+	}
 }
 
 func TestStreamReducerMultiMiBAndOversizedLine(t *testing.T) {
@@ -1447,6 +1452,87 @@ func TestManagerScoutBackendLifecycleAndPolicies(t *testing.T) {
 	t.Cleanup(func() { _ = rwMgr.Close() })
 	if _, err := rwMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "readonly") {
 		t.Fatalf("expected readonly refusal, got %v", err)
+	}
+}
+
+func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script test")
+	}
+
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "work")
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakePi := filepath.Join(tmp, "custom-pi")
+	script := "#!/bin/sh\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"s=%s r=%s u=%s\"}]}}\\n' \"${TEST_SG_SANDBOX:-}\" \"${TEST_SG_ROLE:-}\" \"${TEST_SG_UNLISTED:-}\"\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_SG_SANDBOX", "sandbox-ok")
+	t.Setenv("TEST_SG_ROLE", "role-ok")
+	t.Setenv("TEST_SG_UNLISTED", "must-not-leak")
+
+	cfg := config.Config{
+		StateDir:       filepath.Join(tmp, "state"),
+		MaxConcurrent:  1,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 4096,
+		GracePeriodMS:  1000,
+		Sandbox: config.SandboxConfig{
+			Enabled:      false,
+			EnvAllowlist: []string{"TEST_SG_SANDBOX", "NODE_OPTIONS", "BAD=KEY", ""},
+		},
+		Roles: map[string]config.RoleConfig{
+			"custom": {
+				Backend:      "pi",
+				Binary:       fakePi,
+				EnvAllowlist: []string{"TEST_SG_ROLE"},
+				MaxHeapMB:    128,
+				TimeoutS:     30,
+			},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "custom", Workdir: workDir, Prompt: "hello"})
+	if err != nil {
+		t.Fatalf("RunSync() error = %v", err)
+	}
+	if snap.State != StateCompleted {
+		t.Fatalf("State = %q, want completed (error=%q)", snap.State, snap.Error)
+	}
+	if snap.FinalReply != "s=sandbox-ok r=role-ok u=" {
+		t.Fatalf("FinalReply = %q, want allowlisted vars only", snap.FinalReply)
+	}
+
+	// Sandbox-enabled pi role fails closed before launch when pi_models_path is missing.
+	sbCfg := cfg
+	sbCfg.StateDir = filepath.Join(tmp, "state-sb")
+	sbCfg.Sandbox = config.SandboxConfig{
+		Enabled:      true,
+		Fallback:     "fail",
+		PiModelsPath: filepath.Join(tmp, "missing-models.json"),
+	}
+	sbMgr, err := NewManager(Options{
+		Config: sbCfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sbMgr.Close() })
+	if _, err := sbMgr.Spawn(context.Background(), SpawnRequest{Role: "custom", Workdir: workDir, Prompt: "hello"}); err == nil || !strings.Contains(err.Error(), "pi_models_path") {
+		t.Fatalf("expected pi_models_path failure before launch, got %v", err)
 	}
 }
 

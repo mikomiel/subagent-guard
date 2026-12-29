@@ -32,6 +32,8 @@ export const PRIVILEGED_OVERRIDE_KEYS = new Set([
   "env",
   "env_allowlist",
   "envAllowlist",
+  "pi_models_path",
+  "piModelsPath",
 ]);
 
 function trimNonEmpty(value) {
