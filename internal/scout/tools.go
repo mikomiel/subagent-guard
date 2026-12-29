@@ -319,7 +319,7 @@ func (t *Toolbox) execGrep(ctx context.Context, raw []byte) (string, error) {
 			return nil
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" {
+			if isGitComponent(d.Name()) {
 				return fs.SkipDir
 			}
 			return nil
@@ -440,7 +440,7 @@ func (t *Toolbox) execFind(ctx context.Context, raw []byte) (string, error) {
 		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		if d.IsDir() && d.Name() == ".git" {
+		if d.IsDir() && isGitComponent(d.Name()) {
 			return fs.SkipDir
 		}
 		if isGitPath(p) {
@@ -521,7 +521,7 @@ func (t *Toolbox) execLS(raw []byte) (string, error) {
 	}
 	filtered := make([]fs.DirEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.Name() == ".git" {
+		if isGitComponent(e.Name()) {
 			continue
 		}
 		filtered = append(filtered, e)
@@ -616,8 +616,17 @@ func (t *Toolbox) rejectSymlinkComponents(rel string) error {
 	return nil
 }
 
+func isGitComponent(name string) bool {
+	return strings.EqualFold(strings.TrimRight(name, ". "), ".git")
+}
+
 func isGitPath(p string) bool {
-	return slices.Contains(strings.Split(strings.ReplaceAll(p, "\\", "/"), "/"), ".git")
+	for seg := range strings.SplitSeq(strings.ReplaceAll(p, "\\", "/"), "/") {
+		if isGitComponent(seg) {
+			return true
+		}
+	}
+	return false
 }
 
 func readProbe(r io.Reader) ([]byte, error) {

@@ -120,8 +120,10 @@ Because `scout` runs in-process without Bubblewrap, `systemd-run`, or
   non-overlap, and `allowed_workdir_roots`.
 - **Filesystem confinement (`os.Root`)**: All four tools (`read`, `grep`,
   `find`, `ls`) operate exclusively through Go's `os.Root` handle opened on the
-  canonicalized workdir. Absolute paths, `..` traversal, NUL bytes, `.git` and
-  `.git/...` entries, and symlinks are blocked or skipped during directory walks.
+  canonicalized workdir. Absolute paths, `..` traversal, NUL bytes,
+  case-insensitive `.git` path segments (including nested `.git` directories
+  and trailing dot/space variants such as `.git.`), and symlinks are blocked or
+  skipped during directory walks.
 - **Resource and input bounds**: Outputs are truncated to valid UTF-8 within
   32 KiB; `read` caps at 500 lines and refuses binary files (NUL in the first
   8 KiB); `grep` caps RE2 pattern length at 512 bytes, per-file reads at 2 MiB,

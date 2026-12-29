@@ -30,6 +30,21 @@ func setupFixture(t *testing.T) (workDir, outsideSecret string) {
 	if err := os.WriteFile(filepath.Join(workDir, "sub", ".git", "config"), []byte("nested-secret-git-config\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(workDir, ".GIT"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".GIT", "config"), []byte("upper-secret-git-config\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, ".github", "workflows"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".github", "workflows", "ci.yml"), []byte("name: CI\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".gitignore"), []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(outsideSecret, []byte("top-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -74,13 +89,25 @@ func TestToolboxConfinementAndTools(t *testing.T) {
 	if _, err := tb.Execute(t.Context(), "read", []byte(`{"path":"bin.dat"}`)); err == nil || !strings.Contains(err.Error(), "binary") {
 		t.Fatalf("expected binary refusal, got %v", err)
 	}
-	// traversal, outside symlink, nested .git, and in-workspace .git symlinks refused across all tools
-	for _, bad := range []string{`{"path":"../secret.txt"}`, `{"path":"/etc/passwd"}`, `{"path":".git/HEAD"}`, `{"path":"sub/.git"}`, `{"path":"sub/.git/config"}`, `{"path":"escape.txt"}`, `{"path":"leak"}`, `{"path":"gitlink/config"}`} {
+	// traversal, outside symlink, nested/case-variant .git, and in-workspace .git symlinks refused across all tools
+	for _, bad := range []string{
+		`{"path":"../secret.txt"}`,
+		`{"path":"/etc/passwd"}`,
+		`{"path":".git/HEAD"}`,
+		`{"path":"sub/.git"}`,
+		`{"path":"sub/.git/config"}`,
+		`{"path":".GIT/config"}`,
+		`{"path":"sub/.GiT/config"}`,
+		`{"path":".git./config"}`,
+		`{"path":"escape.txt"}`,
+		`{"path":"leak"}`,
+		`{"path":"gitlink/config"}`,
+	} {
 		if _, err := tb.Execute(t.Context(), "read", []byte(bad)); err == nil {
 			t.Fatalf("read %s unexpectedly succeeded", bad)
 		}
 	}
-	for _, bad := range []string{`{"path":"sub/.git"}`, `{"path":"sub/.git/config"}`} {
+	for _, bad := range []string{`{"path":"sub/.git"}`, `{"path":"sub/.git/config"}`, `{"path":".GIT/config"}`, `{"path":"sub/.GiT/config"}`, `{"path":".git./config"}`} {
 		if _, err := tb.Execute(t.Context(), "ls", []byte(bad)); err == nil || !strings.Contains(err.Error(), ".git") {
 			t.Fatalf("ls %s expected .git refusal, got %v", bad, err)
 		}
@@ -91,6 +118,21 @@ func TestToolboxConfinementAndTools(t *testing.T) {
 		if _, err := tb.Execute(t.Context(), "grep", []byte(grepArg)); err == nil || !strings.Contains(err.Error(), ".git") {
 			t.Fatalf("grep %s expected .git refusal, got %v", grepArg, err)
 		}
+	}
+	if rootLS, err := tb.Execute(t.Context(), "ls", []byte(`{"path":"."}`)); err != nil || strings.Contains(rootLS, ".GIT") || !strings.Contains(rootLS, ".gitignore") || !strings.Contains(rootLS, ".github") {
+		t.Fatalf("ls . unexpected filtering: out=%q err=%v", rootLS, err)
+	}
+	if rootFind, err := tb.Execute(t.Context(), "find", []byte(`{"path":"."}`)); err != nil || strings.Contains(rootFind, ".GIT") || !strings.Contains(rootFind, ".gitignore") || !strings.Contains(rootFind, ".github/workflows/ci.yml") {
+		t.Fatalf("find . unexpected filtering: out=%q err=%v", rootFind, err)
+	}
+	if giOut, err := tb.Execute(t.Context(), "read", []byte(`{"path":".gitignore"}`)); err != nil || !strings.Contains(giOut, "*.log") {
+		t.Fatalf("read .gitignore failed: out=%q err=%v", giOut, err)
+	}
+	if ciOut, err := tb.Execute(t.Context(), "read", []byte(`{"path":".github/workflows/ci.yml"}`)); err != nil || !strings.Contains(ciOut, "name: CI") {
+		t.Fatalf("read .github/workflows/ci.yml failed: out=%q err=%v", ciOut, err)
+	}
+	if upperOut, err := tb.Execute(t.Context(), "grep", []byte(`{"pattern":"upper-secret-git-config"}`)); err != nil || strings.Contains(upperOut, "upper-secret-git-config") {
+		t.Fatalf("grep leaked .GIT content: out=%q err=%v", upperOut, err)
 	}
 	if subLS, err := tb.Execute(t.Context(), "ls", []byte(`{"path":"sub"}`)); err != nil || strings.Contains(subLS, ".git") {
 		t.Fatalf("ls sub leaked nested .git: out=%q err=%v", subLS, err)
@@ -124,9 +166,9 @@ func TestToolboxConfinementAndTools(t *testing.T) {
 	if err != nil || strings.TrimSpace(fout) != "sub/note.md" {
 		t.Fatalf("find = %q err=%v", fout, err)
 	}
-	// ls hides .git
+	// ls hides .git and .GIT while keeping .gitignore and .github
 	lout, err := tb.Execute(t.Context(), "ls", []byte(`{"path":"."}`))
-	if err != nil || !strings.Contains(lout, "hello.txt") || strings.Contains(lout, ".git") {
+	if err != nil || !strings.Contains(lout, "hello.txt") || strings.Contains(lout, "\t.git\n") || strings.Contains(lout, "\t.GIT\n") {
 		t.Fatalf("ls = %q err=%v", lout, err)
 	}
 
