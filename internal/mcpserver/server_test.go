@@ -70,7 +70,7 @@ func TestListToolsContractAndNoPrivilegedFields(t *testing.T) {
 			MinAvailableMB: 64,
 			MaxOutputBytes: 4096,
 			GracePeriodMS:  500,
-			StateDir:       t.TempDir(),
+			StateDir:       filepath.Join(t.TempDir(), "state"),
 			Roles: map[string]config.RoleConfig{
 				"scout": {Backend: "pi", Readonly: true, Tools: []string{"read"}, MaxHeapMB: 256, TimeoutS: 60},
 			},
@@ -122,7 +122,7 @@ func TestMCPFanOutWaitContinueStopAndSeparation(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 4096,
 		GracePeriodMS:  500,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"scout": {
 				Backend:   "command",
@@ -366,7 +366,7 @@ func TestMCPMaxConcurrencyRefusal(t *testing.T) {
 			MinAvailableMB: 64,
 			MaxOutputBytes: 1024,
 			GracePeriodMS:  300,
-			StateDir:       t.TempDir(),
+			StateDir:       filepath.Join(t.TempDir(), "state"),
 			Roles: map[string]config.RoleConfig{
 				"s": {Backend: "command", Command: []string{"/bin/sh", "-c", "sleep 2"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
 			},

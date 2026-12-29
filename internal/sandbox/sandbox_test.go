@@ -368,7 +368,7 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	}
 
 	// Single-writer exclusion, symlink alias, concurrent scouts, and Hold().
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	realWork := filepath.Join(t.TempDir(), "real")
 	if err := os.Mkdir(realWork, 0o700); err != nil {
 		t.Fatal(err)
@@ -551,6 +551,9 @@ func TestEnsurePrivateDirAndLockHardening(t *testing.T) {
 	}
 
 	fileSymState := filepath.Join(base, "file-sym-state")
+	if err := EnsurePrivateDir(fileSymState); err != nil {
+		t.Fatal(err)
+	}
 	if err := EnsurePrivateDir(filepath.Join(fileSymState, "locks")); err != nil {
 		t.Fatal(err)
 	}
@@ -566,11 +569,11 @@ func TestEnsurePrivateDirAndLockHardening(t *testing.T) {
 	if err := os.Symlink(decoy, heldPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := locker.Acquire(fileSymState, work, false); err == nil {
-		t.Fatal("Acquire with symlinked held marker succeeded, want error")
+	if _, err := locker.Acquire(fileSymState, work, false); err == nil || !strings.Contains(err.Error(), "invalid held lock marker") {
+		t.Fatalf("Acquire with symlinked held marker err = %v, want invalid held lock marker", err)
 	}
-	if err := locker.ClearHeld(fileSymState, work); err == nil {
-		t.Fatal("ClearHeld with symlinked held marker succeeded, want error")
+	if err := locker.ClearHeld(fileSymState, work); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ClearHeld with symlinked held marker err = %v, want symlink error", err)
 	}
 	if err := os.Remove(heldPath); err != nil {
 		t.Fatal(err)
@@ -581,11 +584,11 @@ func TestEnsurePrivateDirAndLockHardening(t *testing.T) {
 	if err := os.Symlink(decoy, lockPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := locker.Acquire(fileSymState, work, false); err == nil {
-		t.Fatal("Acquire with symlinked lockfile succeeded, want error")
+	if _, err := locker.Acquire(fileSymState, work, false); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Acquire with symlinked lockfile err = %v, want symlink error", err)
 	}
-	if err := locker.ClearHeld(fileSymState, work); err == nil {
-		t.Fatal("ClearHeld with symlinked lockfile succeeded, want error")
+	if err := locker.ClearHeld(fileSymState, work); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ClearHeld with symlinked lockfile err = %v, want symlink error", err)
 	}
 }
 
