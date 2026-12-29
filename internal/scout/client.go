@@ -310,10 +310,15 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 	for _, m := range messages {
 		switch m.Role {
 		case "user":
-			anMsgs = append(anMsgs, anMsg{
-				Role:    "user",
-				Content: []anBlock{{Type: "text", Text: m.Text}},
-			})
+			blk := anBlock{Type: "text", Text: m.Text}
+			if len(anMsgs) > 0 && anMsgs[len(anMsgs)-1].Role == "user" {
+				anMsgs[len(anMsgs)-1].Content = append(anMsgs[len(anMsgs)-1].Content, blk)
+			} else {
+				anMsgs = append(anMsgs, anMsg{
+					Role:    "user",
+					Content: []anBlock{blk},
+				})
+			}
 		case "assistant":
 			blocks := make([]anBlock, 0, len(m.ToolCalls)+1)
 			if m.Text != "" {

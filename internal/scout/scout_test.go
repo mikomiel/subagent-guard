@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/subagent-guard/internal/config"
 )
@@ -459,4 +462,597 @@ func TestScoutPersistsSessionOnTurnError(t *testing.T) {
 	if !resumedHasHistory.Load() || !strings.Contains(events.String(), "resumed ok") {
 		t.Fatalf("resumed Run() did not transmit persisted turn-1 transcript: events=%s", events.String())
 	}
+}
+
+type cancelOnEventWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	match   string
+	nth     int
+	seen    int
+	cancel  context.CancelFunc
+	onMatch func()
+}
+
+func (w *cancelOnEventWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	if w.match != "" && strings.Contains(string(p), w.match) {
+		w.seen++
+		if w.seen == w.nth {
+			if w.onMatch != nil {
+				w.onMatch()
+			}
+			w.cancel()
+		}
+	}
+	return len(p), nil
+}
+
+func validateOpenAIMessages(rawMsgs []any) error {
+	pending := make(map[string]bool)
+	for i, item := range rawMsgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return errors.New("message is not an object")
+		}
+		role, _ := m["role"].(string)
+		if role == "tool" {
+			id, _ := m["tool_call_id"].(string)
+			if id == "" || !pending[id] {
+				return errors.New("unexpected or orphaned tool message at index " + string(rune('0'+i%10)))
+			}
+			delete(pending, id)
+			continue
+		}
+		if len(pending) > 0 {
+			return errors.New("unanswered tool_calls before role " + role)
+		}
+		if role == "assistant" {
+			if tcs, ok := m["tool_calls"].([]any); ok {
+				for _, tcItem := range tcs {
+					tc, _ := tcItem.(map[string]any)
+					id, _ := tc["id"].(string)
+					if id == "" || pending[id] {
+						return errors.New("invalid or duplicate tool_call id")
+					}
+					pending[id] = true
+				}
+			}
+		}
+	}
+	if len(pending) > 0 {
+		return errors.New("unanswered trailing tool_calls")
+	}
+	return nil
+}
+
+func validateAnthropicMessages(rawMsgs []any) error {
+	if len(rawMsgs) == 0 {
+		return errors.New("messages must be non-empty")
+	}
+	prevRole := ""
+	pending := make(map[string]bool)
+	for _, item := range rawMsgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return errors.New("message is not an object")
+		}
+		role, _ := m["role"].(string)
+		if role != "user" && role != "assistant" {
+			return errors.New("invalid role " + role)
+		}
+		if prevRole == role {
+			return errors.New("roles must alternate: consecutive " + role)
+		}
+		content, ok := m["content"].([]any)
+		if !ok || len(content) == 0 {
+			return errors.New("content must be non-empty array")
+		}
+		if len(pending) > 0 {
+			if role != "user" {
+				return errors.New("unanswered tool_use before role " + role)
+			}
+			sawNonToolResult := false
+			for _, blkItem := range content {
+				blk, _ := blkItem.(map[string]any)
+				btype, _ := blk["type"].(string)
+				if btype == "tool_result" {
+					if sawNonToolResult {
+						return errors.New("tool_result must precede non-tool_result blocks")
+					}
+					id, _ := blk["tool_use_id"].(string)
+					if id == "" || !pending[id] {
+						return errors.New("unexpected or duplicate tool_result id")
+					}
+					delete(pending, id)
+				} else {
+					sawNonToolResult = true
+				}
+			}
+			if len(pending) > 0 {
+				return errors.New("unanswered tool_use ids in following user message")
+			}
+		} else {
+			for _, blkItem := range content {
+				blk, _ := blkItem.(map[string]any)
+				if btype, _ := blk["type"].(string); btype == "tool_result" {
+					return errors.New("unexpected tool_result without preceding tool_use")
+				}
+			}
+		}
+		if role == "assistant" {
+			for _, blkItem := range content {
+				blk, _ := blkItem.(map[string]any)
+				if btype, _ := blk["type"].(string); btype == "tool_use" {
+					id, _ := blk["id"].(string)
+					if id == "" || pending[id] {
+						return errors.New("invalid or duplicate tool_use id")
+					}
+					pending[id] = true
+				}
+			}
+		}
+		prevRole = role
+	}
+	if len(pending) > 0 {
+		return errors.New("unanswered trailing tool_use")
+	}
+	return nil
+}
+
+func newStrictScoutServer(t *testing.T, family string, firstTurnBody string, onResume func(rawMsgs []any)) *httptest.Server {
+	t.Helper()
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+			http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		rawMsgs, _ := body["messages"].([]any)
+		var verr error
+		if family == "openai" {
+			verr = validateOpenAIMessages(rawMsgs)
+		} else {
+			verr = validateAnthropicMessages(rawMsgs)
+		}
+		if verr != nil {
+			http.Error(w, verr.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if step.Add(1) == 1 {
+			_, _ = w.Write([]byte(firstTurnBody))
+			return
+		}
+		if onResume != nil {
+			onResume(rawMsgs)
+		}
+		if family == "openai" {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"resumed ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}}`))
+		} else {
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"resumed ok"}],"usage":{"input_tokens":5,"output_tokens":4}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+type manualErrCtx struct {
+	context.Context
+	mu   sync.Mutex
+	err  error
+	done chan struct{}
+	once sync.Once
+}
+
+func newManualErrCtx(parent context.Context) (*manualErrCtx, func(error)) {
+	c := &manualErrCtx{Context: parent, done: make(chan struct{})}
+	return c, func(cause error) {
+		c.once.Do(func() {
+			c.mu.Lock()
+			c.err = cause
+			c.mu.Unlock()
+			close(c.done)
+		})
+	}
+}
+
+func (c *manualErrCtx) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *manualErrCtx) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	return c.Context.Err()
+}
+
+func (c *manualErrCtx) Deadline() (time.Time, bool) {
+	return c.Context.Deadline()
+}
+
+func readSessionJSONL(t *testing.T, path string) []Message {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read session.jsonl: %v", err)
+	}
+	var msgs []Message
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var m Message
+		if err := jsonv2.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("decode session line %q: %v", line, err)
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs
+}
+
+func writeSessionJSONL(t *testing.T, path string, msgs []Message) {
+	t.Helper()
+	var buf bytes.Buffer
+	for _, m := range msgs {
+		data, err := jsonv2.Marshal(m)
+		if err != nil {
+			t.Fatalf("encode message: %v", err)
+		}
+		buf.Write(data)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write poisoned session.jsonl: %v", err)
+	}
+}
+
+func TestScoutInterruptAndResumeStrictProviders(t *testing.T) {
+	t.Parallel()
+
+	families := []struct {
+		name      string
+		firstTurn string
+	}{
+		{
+			name:      "openai",
+			firstTurn: `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}},{"id":"c2","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}},{"id":"c3","type":"function","function":{"name":"find","arguments":"{\"pattern\":\"*.md\"}"}}]}}]}`,
+		},
+		{
+			name:      "anthropic",
+			firstTurn: `{"content":[{"type":"tool_use","id":"c1","name":"read","input":{"path":"hello.txt"}},{"type":"tool_use","id":"c2","name":"ls","input":{"path":"."}},{"type":"tool_use","id":"c3","name":"find","input":{"pattern":"*.md"}}]}`,
+		},
+	}
+
+	cases := []struct {
+		name        string
+		match       string
+		nth         int
+		cause       error
+		wantTool1OK bool
+		wantSynth   []string
+	}{
+		{
+			name:        "cancel_before_tool_loop",
+			match:       `"type":"message_end"`,
+			nth:         1,
+			cause:       context.Canceled,
+			wantTool1OK: false,
+			wantSynth:   []string{"c1", "c2", "c3"},
+		},
+		{
+			name:        "cancel_mid_multitool_loop",
+			match:       `"type":"tool_execution_start"`,
+			nth:         2,
+			cause:       context.Canceled,
+			wantTool1OK: true,
+			wantSynth:   []string{"c3"},
+		},
+		{
+			name:        "timeout_mid_multitool_loop",
+			match:       `"type":"tool_execution_start"`,
+			nth:         2,
+			cause:       context.DeadlineExceeded,
+			wantTool1OK: true,
+			wantSynth:   []string{"c3"},
+		},
+	}
+
+	for _, fam := range families {
+		for _, tc := range cases {
+			t.Run(fam.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				workDir, _ := setupFixture(t)
+				var resumed atomic.Bool
+				var resumedMsgs []any
+				srv := newStrictScoutServer(t, fam.name, fam.firstTurn, func(rawMsgs []any) {
+					resumedMsgs = rawMsgs
+					resumed.Store(true)
+				})
+				role := config.RoleConfig{
+					Backend:   "scout",
+					APIFamily: fam.name,
+					Model:     "example-scout",
+					BaseURL:   srv.URL,
+					Readonly:  true,
+					Tools:     []string{"read", "ls", "find"},
+					MaxTurns:  4,
+				}
+				sess := filepath.Join(t.TempDir(), "session.jsonl")
+				ctx, fail := newManualErrCtx(t.Context())
+				ew := &cancelOnEventWriter{
+					match:  tc.match,
+					nth:    tc.nth,
+					cancel: func() { fail(tc.cause) },
+				}
+				err := Run(ctx, Request{
+					Role:        role,
+					Workdir:     workDir,
+					Prompt:      "inspect files",
+					SessionPath: sess,
+					EventWriter: ew,
+				})
+				if !errors.Is(err, tc.cause) {
+					t.Fatalf("interrupted Run() error = %v, want %v", err, tc.cause)
+				}
+				msgs := readSessionJSONL(t, sess)
+				if tc.wantTool1OK {
+					if len(msgs) != 5 || msgs[2].Role != "tool" || msgs[2].ToolCallID != "c1" || msgs[2].IsError || !strings.Contains(msgs[2].Text, "alpha match") {
+						t.Fatalf("expected c1 real result preserved, got %+v", msgs)
+					}
+				} else if len(msgs) != 5 {
+					t.Fatalf("expected 5 repaired messages (user, assistant, 3 tool), got %d: %+v", len(msgs), msgs)
+				}
+				byID := make(map[string]Message)
+				for _, m := range msgs {
+					if m.Role == "tool" {
+						byID[m.ToolCallID] = m
+					}
+				}
+				for _, id := range tc.wantSynth {
+					tm, ok := byID[id]
+					if !ok || !tm.IsError || tm.Text != interruptedToolResultText {
+						t.Fatalf("expected synthesized interrupted tool result for %s, got %+v (all=%+v)", id, tm, msgs)
+					}
+				}
+
+				// Resume against strict validator must succeed.
+				var resumeEvents bytes.Buffer
+				if err := Run(t.Context(), Request{
+					Role:        role,
+					Workdir:     workDir,
+					Prompt:      "continue after interrupt",
+					SessionPath: sess,
+					EventWriter: &resumeEvents,
+				}); err != nil {
+					t.Fatalf("resumed Run() error = %v", err)
+				}
+				if !resumed.Load() || !strings.Contains(resumeEvents.String(), "resumed ok") {
+					t.Fatalf("expected resumed completion, resumed=%t events=%s", resumed.Load(), resumeEvents.String())
+				}
+				if fam.name == "anthropic" {
+					if len(resumedMsgs) != 3 {
+						t.Fatalf("expected 3 alternating Anthropic messages on resume, got %d: %+v", len(resumedMsgs), resumedMsgs)
+					}
+					last := resumedMsgs[2].(map[string]any)
+					blocks := last["content"].([]any)
+					if last["role"] != "user" || len(blocks) != 4 {
+						t.Fatalf("expected merged [3 tool_result, text] user message, got %+v", last)
+					}
+					if blocks[3].(map[string]any)["type"] != "text" {
+						t.Fatalf("expected trailing text block in merged user turn, got %+v", blocks)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRepairTranscriptAndLoadTimeRepair(t *testing.T) {
+	t.Parallel()
+
+	// Pure helper edge cases (does not mutate input).
+	input := []Message{
+		{Role: "tool", ToolCallID: "orphan-start", ToolName: "ls", Text: "drop"},
+		{Role: "user", Text: "q1"},
+		{Role: "tool", ToolCallID: "orphan-after-user", ToolName: "ls", Text: "drop"},
+		{
+			Role: "assistant",
+			ToolCalls: []ToolCall{
+				{ID: "a1", Name: "read", Args: []byte(`{"path":"hello.txt"}`)},
+				{ID: "a2", Name: "ls", Args: []byte(`{"path":"."}`)},
+			},
+		},
+		{Role: "tool", ToolCallID: "unknown", ToolName: "ls", Text: "drop"},
+		{Role: "tool", ToolCallID: "a2", ToolName: "ls", Text: "out-of-order-a2"},
+		{Role: "tool", ToolCallID: "a2", ToolName: "ls", Text: "duplicate-a2"},
+		{Role: "user", Text: "q2"},
+		{Role: "assistant", Text: "plain answer"},
+		{Role: "tool", ToolCallID: "orphan-after-text", ToolName: "read", Text: "drop"},
+		{
+			Role: "assistant",
+			ToolCalls: []ToolCall{
+				{ID: "dup", Name: "read", Args: []byte(`{"path":"hello.txt"}`)},
+				{ID: "dup", Name: "ls", Args: []byte(`{"path":"."}`)},
+			},
+		},
+		{Role: "tool", ToolCallID: "dup", ToolName: "read", Text: "first-dup"},
+	}
+	origCopy := append([]Message(nil), input...)
+	got := repairTranscript(input)
+	if !reflect.DeepEqual(input, origCopy) {
+		t.Fatal("repairTranscript mutated its input slice")
+	}
+	want := []Message{
+		{Role: "user", Text: "q1"},
+		{
+			Role: "assistant",
+			ToolCalls: []ToolCall{
+				{ID: "a1", Name: "read", Args: []byte(`{"path":"hello.txt"}`)},
+				{ID: "a2", Name: "ls", Args: []byte(`{"path":"."}`)},
+			},
+		},
+		{Role: "tool", ToolCallID: "a2", ToolName: "ls", Text: "out-of-order-a2"},
+		{Role: "tool", ToolCallID: "a1", ToolName: "read", Text: interruptedToolResultText, IsError: true},
+		{Role: "user", Text: "q2"},
+		{Role: "assistant", Text: "plain answer"},
+		{
+			Role: "assistant",
+			ToolCalls: []ToolCall{
+				{ID: "dup", Name: "read", Args: []byte(`{"path":"hello.txt"}`)},
+				{ID: "dup", Name: "ls", Args: []byte(`{"path":"."}`)},
+			},
+		},
+		{Role: "tool", ToolCallID: "dup", ToolName: "read", Text: "first-dup"},
+		{Role: "tool", ToolCallID: "dup", ToolName: "ls", Text: interruptedToolResultText, IsError: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("repairTranscript() mismatch:\n got: %+v\nwant: %+v", got, want)
+	}
+	if !reflect.DeepEqual(repairTranscript(got), got) {
+		t.Fatal("repairTranscript is not idempotent")
+	}
+	if repairTranscript(nil) != nil {
+		t.Fatal("repairTranscript(nil) should return nil")
+	}
+
+	// End-to-end load-time repair for trailing and mid-history poisoned session.jsonl files.
+	poisonedCases := []struct {
+		name string
+		msgs []Message
+	}{
+		{
+			name: "trailing_dangling",
+			msgs: []Message{
+				{Role: "user", Text: "first"},
+				{
+					Role: "assistant",
+					ToolCalls: []ToolCall{
+						{ID: "p1", Name: "read", Args: []byte(`{"path":"hello.txt"}`)},
+						{ID: "p2", Name: "ls", Args: []byte(`{"path":"."}`)},
+					},
+				},
+				{Role: "tool", ToolCallID: "p1", ToolName: "read", Text: "partial output"},
+			},
+		},
+		{
+			name: "mid_history_dangling_and_orphan",
+			msgs: []Message{
+				{Role: "tool", ToolCallID: "stray", ToolName: "ls", Text: "orphan"},
+				{Role: "user", Text: "first"},
+				{
+					Role: "assistant",
+					ToolCalls: []ToolCall{
+						{ID: "p1", Name: "read", Args: []byte(`{"path":"hello.txt"}`)},
+						{ID: "p2", Name: "ls", Args: []byte(`{"path":"."}`)},
+					},
+				},
+				{Role: "user", Text: "prior failed continue"},
+			},
+		},
+	}
+
+	for _, family := range []string{"openai", "anthropic"} {
+		for _, pc := range poisonedCases {
+			t.Run(family+"/"+pc.name, func(t *testing.T) {
+				t.Parallel()
+				workDir, _ := setupFixture(t)
+				var callCount atomic.Int32
+				var capturedMsgs []any
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+						http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+						return
+					}
+					rawMsgs, _ := body["messages"].([]any)
+					var verr error
+					if family == "openai" {
+						verr = validateOpenAIMessages(rawMsgs)
+					} else {
+						verr = validateAnthropicMessages(rawMsgs)
+					}
+					if verr != nil {
+						http.Error(w, verr.Error(), http.StatusBadRequest)
+						return
+					}
+					capturedMsgs = rawMsgs
+					callCount.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					if family == "openai" {
+						_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"repaired ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`))
+					} else {
+						_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"repaired ok"}],"usage":{"input_tokens":4,"output_tokens":3}}`))
+					}
+				}))
+				defer srv.Close()
+
+				sess := filepath.Join(t.TempDir(), "session.jsonl")
+				writeSessionJSONL(t, sess, pc.msgs)
+
+				var events bytes.Buffer
+				if err := Run(t.Context(), Request{
+					Role: config.RoleConfig{
+						Backend:   "scout",
+						APIFamily: family,
+						Model:     "example-scout",
+						BaseURL:   srv.URL,
+						Readonly:  true,
+						Tools:     []string{"read", "ls"},
+						MaxTurns:  4,
+					},
+					Workdir:     workDir,
+					Prompt:      "resume poisoned session",
+					SessionPath: sess,
+					EventWriter: &events,
+				}); err != nil {
+					t.Fatalf("Run() on poisoned session failed: %v", err)
+				}
+				if callCount.Load() != 1 || !strings.Contains(events.String(), "repaired ok") {
+					t.Fatalf("expected 1 successful upstream call, calls=%d events=%s", callCount.Load(), events.String())
+				}
+				if family == "anthropic" {
+					// Ensure all roles strictly alternate and no tool_result is orphaned.
+					if len(capturedMsgs) != 3 {
+						t.Fatalf("expected 3 alternating Anthropic messages, got %d: %+v", len(capturedMsgs), capturedMsgs)
+					}
+				}
+				persisted := readSessionJSONL(t, sess)
+				if err := validatePersistedPairs(persisted); err != nil {
+					t.Fatalf("persisted session invalid after resume: %v (%+v)", err, persisted)
+				}
+			})
+		}
+	}
+}
+
+func validatePersistedPairs(msgs []Message) error {
+	pending := make(map[string]bool)
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			if !pending[m.ToolCallID] {
+				return errors.New("orphaned or duplicate tool message " + m.ToolCallID)
+			}
+			delete(pending, m.ToolCallID)
+			continue
+		}
+		if len(pending) > 0 {
+			return errors.New("unanswered tool_calls in persisted session")
+		}
+		if m.Role == "assistant" {
+			for _, tc := range m.ToolCalls {
+				pending[tc.ID] = true
+			}
+		}
+	}
+	if len(pending) > 0 {
+		return errors.New("trailing unanswered tool_calls in persisted session")
+	}
+	return nil
 }
