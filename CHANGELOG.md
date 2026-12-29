@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/mikomiel/subagent-guard/compare/v0.3.0...v0.3.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **sandbox:** support explicit pi binary and staged models.json ([#16](https://github.com/mikomiel/subagent-guard/issues/16)) ([d39b096](https://github.com/mikomiel/subagent-guard/commit/d39b0963c9ebeda33ecfbefbd6294ae7164abf03))
+
 ## [0.3.0](https://github.com/mikomiel/subagent-guard/compare/v0.2.0...v0.3.0) (2026-12-29)
 
 
