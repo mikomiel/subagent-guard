@@ -151,6 +151,12 @@ launch time.
   unref'd timer) batch into one `pi.sendMessage` call with
   `customType: "subagent-guard"`, `display: true`, `deliverAs: "steer"`, and
   `triggerTurn: true`.
+- **Delivery retry:** If `pi.sendMessage` is temporarily unavailable or throws,
+  pending runs stay queued (without duplicating on re-entrant callbacks) and
+  retry on an unref'd exponential-backoff timer (default base `250ms`, cap
+  `2000ms`, up to `5` retries). Exhausting retries stops the timer while
+  keeping items queued for the next lifecycle trigger; branch switches, session
+  switches, and shutdown cancel retries and retire affected runs.
 - **Preflight hold and cancelled-dialog recovery:** `session_before_switch`,
   `session_before_fork`, and `session_before_tree` pause wakeup delivery
   without dropping pending runs. Because Pi emits no explicit cancel event if

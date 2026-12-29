@@ -2,6 +2,9 @@ import { formatWakeupBatch } from "./ui.js";
 
 export const DEFAULT_COALESCE_MS = 150;
 export const DEFAULT_PREFLIGHT_RECOVERY_MS = 250;
+export const DEFAULT_RETRY_BASE_MS = 250;
+export const MAX_RETRY_DELAY_MS = 2000;
+export const DEFAULT_MAX_SEND_RETRIES = 5;
 const MAX_PREFLIGHT_RECOVERY_MS = 1000;
 
 export function getSessionId(ctx) {
@@ -74,6 +77,18 @@ export function createDeliveryController(pi, options = {}) {
     Number.isFinite(options.preflightRecoveryMs) && options.preflightRecoveryMs > 0
       ? options.preflightRecoveryMs
       : DEFAULT_PREFLIGHT_RECOVERY_MS;
+  const retryBaseMs =
+    Number.isFinite(options.retryBaseMs) && options.retryBaseMs >= 0
+      ? options.retryBaseMs
+      : DEFAULT_RETRY_BASE_MS;
+  const maxRetryDelayMs =
+    Number.isFinite(options.maxRetryDelayMs) && options.maxRetryDelayMs >= 0
+      ? options.maxRetryDelayMs
+      : MAX_RETRY_DELAY_MS;
+  const maxSendRetries =
+    Number.isInteger(options.maxSendRetries) && options.maxSendRetries >= 0
+      ? options.maxSendRetries
+      : DEFAULT_MAX_SEND_RETRIES;
   const formatEnvelope = options.formatEnvelope ?? ((run) => run);
 
   let currentCtx = null;
@@ -84,12 +99,21 @@ export function createDeliveryController(pi, options = {}) {
   let compacting = false;
   let closed = false;
   let coalesceTimer = null;
+  let retryTimer = null;
+  let consecutiveFailures = 0;
   const pending = [];
 
   function clearCoalesceTimer() {
     if (coalesceTimer !== null) {
       clearTimeout(coalesceTimer);
       coalesceTimer = null;
+    }
+  }
+
+  function clearRetryTimer() {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
     }
   }
 
@@ -161,8 +185,58 @@ export function createDeliveryController(pi, options = {}) {
     };
   }
 
+  function isWrongSession(run, activeSessionId) {
+    return (
+      run.origin?.sessionId !== null &&
+      activeSessionId !== null &&
+      run.origin.sessionId !== activeSessionId
+    );
+  }
+
+  function requeueEligible(items) {
+    if (closed) return;
+    const activeSessionId = getSessionId(currentCtx) ?? boundSessionId;
+    const requeue = [];
+    for (const run of items) {
+      if (run.wakeupRetired) continue;
+      if (isWrongSession(run, activeSessionId)) {
+        run.wakeupRetired = true;
+        continue;
+      }
+      if (!pending.includes(run)) {
+        requeue.push(run);
+      }
+    }
+    if (requeue.length > 0) {
+      pending.unshift(...requeue);
+    }
+  }
+
+  function scheduleRetry() {
+    clearRetryTimer();
+    if (
+      closed ||
+      preflight ||
+      compacting ||
+      pending.length === 0 ||
+      consecutiveFailures > maxSendRetries
+    ) {
+      return;
+    }
+    const delayMs = Math.min(
+      maxRetryDelayMs,
+      retryBaseMs * (2 ** (consecutiveFailures - 1)),
+    );
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      flush();
+    }, delayMs);
+    retryTimer.unref?.();
+  }
+
   function flush() {
     clearCoalesceTimer();
+    clearRetryTimer();
     if (closed || preflight || compacting || pending.length === 0) {
       return false;
     }
@@ -172,11 +246,7 @@ export function createDeliveryController(pi, options = {}) {
     const batch = pending.splice(0, pending.length);
     for (const run of batch) {
       if (run.wakeupRetired) continue;
-      if (
-        run.origin?.sessionId !== null &&
-        activeSessionId !== null &&
-        run.origin.sessionId !== activeSessionId
-      ) {
+      if (isWrongSession(run, activeSessionId)) {
         run.wakeupRetired = true;
         continue;
       }
@@ -184,10 +254,16 @@ export function createDeliveryController(pi, options = {}) {
     }
 
     if (ready.length === 0) {
+      consecutiveFailures = 0;
       return false;
     }
 
     if (typeof pi?.sendMessage !== "function") {
+      requeueEligible(ready);
+      if (!closed && !preflight && !compacting && pending.length > 0) {
+        consecutiveFailures += 1;
+        scheduleRetry();
+      }
       return false;
     }
 
@@ -205,8 +281,14 @@ export function createDeliveryController(pi, options = {}) {
           triggerTurn: true,
         },
       );
+      consecutiveFailures = 0;
       return true;
     } catch {
+      requeueEligible(ready);
+      if (!closed && !preflight && !compacting && pending.length > 0) {
+        consecutiveFailures += 1;
+        scheduleRetry();
+      }
       return false;
     }
   }
@@ -215,6 +297,7 @@ export function createDeliveryController(pi, options = {}) {
     if (closed || preflight || compacting || pending.length === 0) {
       return;
     }
+    clearRetryTimer();
     if (coalesceTimer !== null) {
       return;
     }
@@ -230,11 +313,7 @@ export function createDeliveryController(pi, options = {}) {
       return;
     }
     const activeSessionId = getSessionId(currentCtx) ?? boundSessionId;
-    if (
-      run.origin?.sessionId !== null &&
-      activeSessionId !== null &&
-      run.origin.sessionId !== activeSessionId
-    ) {
+    if (isWrongSession(run, activeSessionId)) {
       run.wakeupRetired = true;
       return;
     }
@@ -250,6 +329,7 @@ export function createDeliveryController(pi, options = {}) {
     preflight = true;
     preflightEpoch += 1;
     clearCoalesceTimer();
+    clearRetryTimer();
     schedulePreflightRecovery(
       {
         epoch: preflightEpoch,
@@ -265,6 +345,7 @@ export function createDeliveryController(pi, options = {}) {
     bindContext(ctx);
     compacting = true;
     clearCoalesceTimer();
+    clearRetryTimer();
   }
 
   function releaseCompaction(ctx) {
@@ -296,7 +377,14 @@ export function createDeliveryController(pi, options = {}) {
       }
     }
 
-    if (!compacting && pending.length > 0) {
+    if (pending.length === 0) {
+      clearCoalesceTimer();
+      clearRetryTimer();
+      consecutiveFailures = 0;
+      return;
+    }
+
+    if (!compacting) {
       flush();
     }
   }
@@ -324,6 +412,8 @@ export function createDeliveryController(pi, options = {}) {
     clearPreflightRecoveryTimer();
     if (sessionChanged) {
       clearCoalesceTimer();
+      clearRetryTimer();
+      consecutiveFailures = 0;
       for (const run of pending) {
         run.wakeupRetired = true;
       }
@@ -345,7 +435,9 @@ export function createDeliveryController(pi, options = {}) {
     preflight = false;
     compacting = false;
     clearCoalesceTimer();
+    clearRetryTimer();
     clearPreflightRecoveryTimer();
+    consecutiveFailures = 0;
     for (const run of pending) {
       run.wakeupRetired = true;
     }
