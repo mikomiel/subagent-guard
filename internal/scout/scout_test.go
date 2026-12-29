@@ -1,10 +1,12 @@
 package scout
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -459,4 +461,83 @@ func TestScoutPersistsSessionOnTurnError(t *testing.T) {
 	if !resumedHasHistory.Load() || !strings.Contains(events.String(), "resumed ok") {
 		t.Fatalf("resumed Run() did not transmit persisted turn-1 transcript: events=%s", events.String())
 	}
+}
+
+type cancelAfterNReader struct {
+	reads  int
+	max    int
+	cancel context.CancelFunc
+	chunk  []byte
+}
+
+func (r *cancelAfterNReader) Read(p []byte) (int, error) {
+	if r.reads >= r.max {
+		return 0, io.EOF
+	}
+	r.reads++
+	if r.reads == 2 && r.cancel != nil {
+		r.cancel()
+	}
+	n := copy(p, r.chunk)
+	return n, nil
+}
+
+func TestScoutToolBounds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("execFind_early_stop", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(workDir, "a"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, rel := range []string{"a/b.txt", "a/c.txt", "a-z.txt"} {
+			if err := os.WriteFile(filepath.Join(workDir, rel), []byte("x\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tb, err := NewToolbox(workDir, []string{"find"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tb.Close() }()
+
+		// WalkDir visits a/, a/b.txt, a/c.txt before a-z.txt; stopping at max_results+1
+		// prevents visiting a-z.txt (which sorts before a/ in global ASCII order).
+		out, err := tb.Execute(t.Context(), "find", []byte(`{"path":".","max_results":2}`))
+		if err != nil {
+			t.Fatalf("find error: %v", err)
+		}
+		want := "a/\na/b.txt\n[results truncated]\n"
+		if out != want {
+			t.Fatalf("execFind walked past max_results+1:\n got: %q\nwant: %q", out, want)
+		}
+
+		// Exact fit (4 entries) must not report truncation and stays sorted.
+		exact, err := tb.Execute(t.Context(), "find", []byte(`{"path":".","max_results":4}`))
+		if err != nil {
+			t.Fatalf("find exact error: %v", err)
+		}
+		wantExact := "a-z.txt\na/\na/b.txt\na/c.txt\n"
+		if exact != wantExact {
+			t.Fatalf("execFind exact fit mismatch:\n got: %q\nwant: %q", exact, wantExact)
+		}
+	})
+
+	t.Run("readBoundedLine_cancels_long_line", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		src := &cancelAfterNReader{max: 20, cancel: cancel, chunk: bytes.Repeat([]byte("a"), 128)}
+		_, trunc, rerr := readBoundedLine(ctx, bufio.NewReaderSize(src, 64), 16)
+		if !errors.Is(rerr, context.Canceled) {
+			t.Fatalf("readBoundedLine err = %v, want context.Canceled", rerr)
+		}
+		if !trunc {
+			t.Fatal("expected trunc=true for line longer than limit")
+		}
+		if src.reads != 2 {
+			t.Fatalf("readBoundedLine reads = %d, want 2 (stopped promptly on cancel)", src.reads)
+		}
+	})
 }
