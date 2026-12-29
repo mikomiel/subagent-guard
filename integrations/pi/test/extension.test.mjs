@@ -451,7 +451,7 @@ test("refuses untrusted privileged overrides and enforces operator config discov
   subagentGuard(h.pi, { binaryPath: fx.binaryPath, configPath: fx.configPath });
   await h.emit("session_start");
 
-  for (const key of ["config_path", "binary_path", "command", "bwrap_path", "hooks", "state_dir"]) {
+  for (const key of ["config_path", "binary_path", "command", "bwrap_path", "hooks", "state_dir", "pi_models_path", "piModelsPath"]) {
     await assert.rejects(
       () => h.callTool("subagent_enable", { [key]: "/tmp/evil" }),
       /SUBAGENT_INVALID_ARGUMENTS.*operator-owned/,
@@ -460,7 +460,7 @@ test("refuses untrusted privileged overrides and enforces operator config discov
 
   await h.callTool("subagent_enable", {});
 
-  for (const key of ["config_path", "binary_path", "command", "bwrap_path", "hooks", "pre_start"]) {
+  for (const key of ["config_path", "binary_path", "command", "bwrap_path", "hooks", "pre_start", "pi_models_path", "piModelsPath"]) {
     await assert.rejects(
       () =>
         h.callTool("agent_spawn", {

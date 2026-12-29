@@ -124,6 +124,7 @@ type SandboxConfig struct {
 	ReadOnlyBinds       []string
 	AllowedWorkdirRoots []string
 	EnvAllowlist        []string
+	PiModelsPath        string
 }
 
 // HooksConfig defines generic operator-configured lifecycle hooks.
@@ -137,6 +138,7 @@ type HooksConfig struct {
 // Executables come strictly from configuration, never from caller prompts.
 type RoleConfig struct {
 	Backend      string
+	Binary       string
 	Command      []string
 	Provider     string
 	Model        string
@@ -191,6 +193,7 @@ type rawSandbox struct {
 	ReadOnlyBinds       jsontext.Value `json:"read_only_binds"`
 	AllowedWorkdirRoots jsontext.Value `json:"allowed_workdir_roots"`
 	EnvAllowlist        jsontext.Value `json:"env_allowlist"`
+	PiModelsPath        jsontext.Value `json:"pi_models_path"`
 }
 
 type rawHooks struct {
@@ -201,6 +204,7 @@ type rawHooks struct {
 
 type rawRole struct {
 	Backend      jsontext.Value `json:"backend"`
+	Binary       jsontext.Value `json:"binary"`
 	Command      jsontext.Value `json:"command"`
 	Provider     jsontext.Value `json:"provider"`
 	Model        jsontext.Value `json:"model"`
@@ -403,6 +407,20 @@ func decodeSandbox(raw jsontext.Value) (SandboxConfig, error) {
 		return SandboxConfig{}, err
 	}
 
+	piModelsPath, err := decodeStringOptional("sandbox.pi_models_path", rs.PiModelsPath)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+	if piModelsPath != "" {
+		if strings.ContainsAny(piModelsPath, "\r\n") {
+			return SandboxConfig{}, errors.New("sandbox.pi_models_path must not contain CR/LF")
+		}
+		piModelsPath, err = validateAbsPath("sandbox.pi_models_path", piModelsPath, true)
+		if err != nil {
+			return SandboxConfig{}, err
+		}
+	}
+
 	return SandboxConfig{
 		Enabled:             enabled,
 		BwrapPath:           bwrapPath,
@@ -411,6 +429,7 @@ func decodeSandbox(raw jsontext.Value) (SandboxConfig, error) {
 		ReadOnlyBinds:       roBinds,
 		AllowedWorkdirRoots: allowedRoots,
 		EnvAllowlist:        envAllow,
+		PiModelsPath:        piModelsPath,
 	}, nil
 }
 
@@ -549,6 +568,23 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 	}
 	if backend != "pi" && backend != "command" && backend != "scout" {
 		return RoleConfig{}, fmt.Errorf("role %q backend must be \"pi\", \"command\", or \"scout\"", name)
+	}
+
+	binary, err := decodeStringOptional("roles."+name+".binary", rr.Binary)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	if binary != "" {
+		if backend != "pi" {
+			return RoleConfig{}, fmt.Errorf("role %q binary is only valid for backend \"pi\"", name)
+		}
+		if strings.ContainsAny(binary, "\r\n") {
+			return RoleConfig{}, fmt.Errorf("role %q binary must not contain CR/LF", name)
+		}
+		binary, err = validateAbsPath("roles."+name+".binary", binary, true)
+		if err != nil {
+			return RoleConfig{}, err
+		}
 	}
 
 	command, err := decodeStringSliceOptional("roles."+name+".command", rr.Command)
@@ -723,6 +759,7 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 
 	return RoleConfig{
 		Backend:      backend,
+		Binary:       binary,
 		Command:      command,
 		Provider:     provider,
 		Model:        model,

@@ -312,6 +312,66 @@ func TestParseRejections(t *testing.T) {
 			want: "must be an absolute path",
 		},
 		{
+			name: "sandbox pi_models_path relative rejected",
+			raw:  `{"sandbox":{"pi_models_path":"models.json"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "sandbox pi_models_path root rejected",
+			raw:  `{"sandbox":{"pi_models_path":"/"},"roles":{"a":{"backend":"pi"}}}`,
+			want: `must not be "/"`,
+		},
+		{
+			name: "sandbox pi_models_path null rejected",
+			raw:  `{"sandbox":{"pi_models_path":null},"roles":{"a":{"backend":"pi"}}}`,
+			want: "pi_models_path must not be null",
+		},
+		{
+			name: "sandbox pi_models_path newline rejected",
+			raw:  `{"sandbox":{"pi_models_path":"/etc/pi/models.json\n"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "CR/LF",
+		},
+		{
+			name: "sandbox pi_models_path nul rejected",
+			raw:  `{"sandbox":{"pi_models_path":"/etc/pi/\u0000models.json"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "NUL",
+		},
+		{
+			name: "role binary relative rejected",
+			raw:  `{"roles":{"a":{"backend":"pi","binary":"bin/pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "role binary root rejected",
+			raw:  `{"roles":{"a":{"backend":"pi","binary":"/"}}}`,
+			want: `must not be "/"`,
+		},
+		{
+			name: "role binary null rejected",
+			raw:  `{"roles":{"a":{"backend":"pi","binary":null}}}`,
+			want: "binary must not be null",
+		},
+		{
+			name: "role binary newline rejected",
+			raw:  `{"roles":{"a":{"backend":"pi","binary":"/usr/local/bin/pi\r\n"}}}`,
+			want: "CR/LF",
+		},
+		{
+			name: "role binary nul rejected",
+			raw:  `{"roles":{"a":{"backend":"pi","binary":"/usr/local/bin/\u0000pi"}}}`,
+			want: "NUL",
+		},
+		{
+			name: "role binary on command rejected",
+			raw:  `{"roles":{"a":{"backend":"command","command":["/bin/true"],"binary":"/usr/local/bin/pi"}}}`,
+			want: `only valid for backend "pi"`,
+		},
+		{
+			name: "role binary on scout rejected",
+			raw:  `{"roles":{"a":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","binary":"/usr/local/bin/pi"}}}`,
+			want: `only valid for backend "pi"`,
+		},
+		{
 			name: "sandbox read_only_binds relative rejected",
 			raw:  `{"sandbox":{"read_only_binds":["etc/ssl"]},"roles":{"a":{"backend":"pi"}}}`,
 			want: "must be an absolute path",
@@ -486,12 +546,18 @@ func TestParseSandboxDefaults(t *testing.T) {
 		t.Fatalf("unexpected omitted defaults: sandbox=%+v hooks=%+v", omitted.Sandbox, omitted.Hooks)
 	}
 
-	present, err := Parse([]byte(`{"sandbox":{},"roles":{"a":{"backend":"pi","allow_network":true,"env_allowlist":["EXAMPLE_KEY"]}}}`))
+	present, err := Parse([]byte(`{"sandbox":{"pi_models_path":"/usr/local/share/example//models.json"},"roles":{"a":{"backend":"pi","binary":"/usr/local/share/example//pi","allow_network":true,"env_allowlist":["EXAMPLE_KEY"]}}}`))
 	if err != nil {
 		t.Fatalf("present sandbox error = %v", err)
 	}
 	if !present.Sandbox.Enabled || present.Sandbox.Fallback != "fail" || present.Sandbox.AllowNetwork {
 		t.Fatalf("unexpected present sandbox defaults: %+v", present.Sandbox)
+	}
+	if present.Sandbox.PiModelsPath != "/usr/local/share/example/models.json" {
+		t.Fatalf("PiModelsPath = %q, want cleaned path", present.Sandbox.PiModelsPath)
+	}
+	if present.Roles["a"].Binary != "/usr/local/share/example/pi" {
+		t.Fatalf("Binary = %q, want cleaned path", present.Roles["a"].Binary)
 	}
 	if present.Roles["a"].AllowNetwork == nil || !*present.Roles["a"].AllowNetwork {
 		t.Fatalf("expected role allow_network=true override, got %+v", present.Roles["a"].AllowNetwork)

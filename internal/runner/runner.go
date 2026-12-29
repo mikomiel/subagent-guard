@@ -166,8 +166,12 @@ func (s *JobSnapshot) normalize() {
 
 // BuildPiArgv builds the isolated Pi headless JSON argv for a configured role.
 func BuildPiArgv(role config.RoleConfig, sessionPath, prompt string) []string {
+	bin := "pi"
+	if role.Binary != "" {
+		bin = role.Binary
+	}
 	argv := []string{
-		"pi",
+		bin,
 		"--mode", "json",
 		"-p",
 		"--no-extensions",
@@ -411,7 +415,11 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		}
 	}
 
-	stageDir, stageCleanup, err := sandbox.StageRoleConfig(runDir, req.Role, role)
+	piModelsPath := ""
+	if m.cfg.Sandbox.Enabled && role.Backend == "pi" {
+		piModelsPath = m.cfg.Sandbox.PiModelsPath
+	}
+	stageDir, stageCleanup, err := sandbox.StageRoleConfigWithModels(runDir, req.Role, role, piModelsPath)
 	if err != nil {
 		return JobSnapshot{}, err
 	}
@@ -500,7 +508,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 			RunDir:      runDir,
 			SessionPath: sessionPath,
 			Argv:        argv,
-			Env:         m.buildEnv(tmpDir, role.MaxHeapMB),
+			Env:         m.buildEnv(tmpDir, role),
 			Readonly:    role.Readonly,
 		}
 
@@ -872,7 +880,7 @@ func (m *Manager) activeUsageLocked() (int, int) {
 	return count, reserved
 }
 
-func (m *Manager) buildEnv(tmpDir string, maxHeapMB int) []string {
+func (m *Manager) buildEnv(tmpDir string, role config.RoleConfig) []string {
 	pathEnv := os.Getenv("PATH")
 	if pathEnv == "" {
 		pathEnv = "/usr/local/bin:/usr/bin:/bin"
@@ -887,12 +895,14 @@ func (m *Manager) buildEnv(tmpDir string, maxHeapMB int) []string {
 		"TMPDIR": tmpDir,
 		"LANG":   "C.UTF-8",
 	}
-	for _, name := range m.opts.EnvPassthrough {
-		if name == "" || strings.ContainsRune(name, '=') || name == "NODE_OPTIONS" {
-			continue
-		}
-		if val, ok := os.LookupEnv(name); ok {
-			base[name] = val
+	for _, list := range [][]string{m.opts.EnvPassthrough, m.cfg.Sandbox.EnvAllowlist, role.EnvAllowlist} {
+		for _, name := range list {
+			if name == "" || strings.ContainsRune(name, '=') || name == "NODE_OPTIONS" {
+				continue
+			}
+			if val, ok := os.LookupEnv(name); ok {
+				base[name] = val
+			}
 		}
 	}
 	for k, v := range m.opts.BaseEnv {
@@ -911,7 +921,7 @@ func (m *Manager) buildEnv(tmpDir string, maxHeapMB int) []string {
 	for _, k := range keys {
 		env = append(env, k+"="+base[k])
 	}
-	return memguard.ApplyNodeOptions(env, maxHeapMB)
+	return memguard.ApplyNodeOptions(env, role.MaxHeapMB)
 }
 
 func (m *Manager) buildHostEnvForSandbox() []string {

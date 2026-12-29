@@ -81,11 +81,13 @@ incrementally tracks `Turns`, `LastTool`, `Usage`, `Lines`, `Bytes`,
 
 `runner.Manager` enforces `max_concurrent` slots, acquires writer exclusion
 locks unconditionally for non-readonly roles, allocates `0700` per-run
-directories (`child/session.jsonl`, ephemeral `stage/role.json`,
-`output.ndjson`, bounded `stderr.log`, atomic `meta.json` at `0600`), builds an
-explicit minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `NODE_OPTIONS`),
-and persists run state so `status` and `continue` work across separate CLI
-invocations with zero idle RAM between runs. When `sandbox.enabled` is true,
+directories (`child/session.jsonl`, ephemeral `stage/role.json`, optional
+`stage/models.json`, `output.ndjson`, bounded `stderr.log`, atomic `meta.json`
+at `0600`), builds an explicit minimal environment (`PATH`, `HOME`, `TMPDIR`,
+`LANG`, `NODE_OPTIONS`, plus configured `env_allowlist` variables consistently
+whether `sandbox.enabled` is true or false), and persists run state so `status`
+and `continue` work across separate CLI invocations with zero idle RAM between
+runs. When `sandbox.enabled` is true,
 Bubblewrap wraps the worker command first and `cgroup_memory_max` wraps the
 outer command. `WrapCommand` remains available for custom outer wrapping.
 
@@ -95,7 +97,11 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
 
 `runner.BuildPiArgv` builds an isolated headless Pi command (`--mode json -p
 --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files
---no-approve`) and inserts `--` before prompts starting with `-`.
+--no-approve`), using optional `roles.<name>.binary` (default `"pi"`) when the
+raw executable is outside `PATH` or shadowed by a wrapper (with
+`sandbox.enabled: true`, the binary and its resolved symlink target must lie
+inside a read-only sandbox mount such as `/usr`, `/usr/local`, or
+`sandbox.read_only_binds`), and inserts `--` before prompts starting with `-`.
 
 ## Bubblewrap confinement, staging, and locks (`internal/sandbox`)
 
@@ -111,11 +117,18 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
   targets for real Git metadata markers and safety bounds, overlays `.git`
   (plus linked-worktree `gitdir`/`commondir` targets, inside or outside
   `workdir`) and nested `read_only_binds` read-only after `--bind` for writable
-  roles, and rewrites Pi's `--session` path to `/run/subagent/run/session.jsonl`.
+  roles, verifies that any `roles.<name>.binary` (and its resolved symlink
+  target) lies inside a read-only sandbox mount or fails closed with
+  `ErrSandboxUnavailable`, and rewrites Pi's `--session` path to
+  `/run/subagent/run/session.jsonl`.
   Live `bwrap` tests in `bwrap_integration_test.go` are strictly opt-in via
   `SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` in an isolated Linux VM.
 - **Ephemeral role staging (`stage.go`)**: Writes only the resolved role
-  definition to `<runDir>/stage/role.json` (`0700`/`0600`) and deletes it
+  definition to `<runDir>/stage/role.json` (`0700`/`0600`) and, when
+  `sandbox.pi_models_path` is set for a `backend: "pi"` role with
+  `sandbox.enabled: true`, stages a validated non-symlink JSON copy (`<= 1 MiB`)
+  at `<runDir>/stage/models.json` (`0600`, mounted read-only at
+  `$PI_CODING_AGENT_DIR/models.json`). Deletes the stage directory
   during teardown.
 - **Single-writer locking (`lock.go`, `lock_unix.go`, `lock_other.go`)**:
   Tracks active canonical workspace paths in-memory and locks a `0600` SHA-256
