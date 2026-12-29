@@ -76,17 +76,21 @@ func (l *WriterLocker) Acquire(stateDir, workdir string, readonly bool) (*LockHa
 		l.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrWriterLockHeld, canonDir)
 	}
-	locksDir := filepath.Join(stateDir, "locks")
-	if err := os.MkdirAll(locksDir, 0o700); err != nil {
+	if err := EnsurePrivateDir(stateDir); err != nil {
 		l.mu.Unlock()
-		return nil, fmt.Errorf("create locks directory: %w", err)
+		return nil, err
 	}
-	if err := os.Chmod(locksDir, 0o700); err != nil {
+	locksDir := filepath.Join(stateDir, "locks")
+	if err := EnsurePrivateDir(locksDir); err != nil {
 		l.mu.Unlock()
-		return nil, fmt.Errorf("chmod locks directory: %w", err)
+		return nil, err
 	}
 
 	lockPath, heldPath := lockPaths(stateDir, canonDir)
+	if _, err := lstatRegularFile(lockPath, "writer lockfile"); err != nil {
+		l.mu.Unlock()
+		return nil, err
+	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		l.mu.Unlock()
@@ -181,6 +185,24 @@ func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	stateExists, err := checkExistingPrivateDir(stateDir)
+	if err != nil {
+		return err
+	}
+	if !stateExists {
+		return nil
+	}
+	locksExists, err := checkExistingPrivateDir(filepath.Join(stateDir, "locks"))
+	if err != nil {
+		return err
+	}
+	if !locksExists {
+		return nil
+	}
+	if _, err := lstatRegularFile(heldPath, "held lock marker"); err != nil {
+		return err
+	}
+
 	if e, exists := l.entries[canonDir]; exists {
 		if !e.held && !e.released {
 			return fmt.Errorf("%w: active writer holds %s", ErrWriterLockHeld, canonDir)
@@ -195,7 +217,11 @@ func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
 		}
 	}
 
-	if _, serr := os.Stat(lockPath); serr == nil {
+	lockExists, err := lstatRegularFile(lockPath, "writer lockfile")
+	if err != nil {
+		return err
+	}
+	if lockExists {
 		f, oerr := os.OpenFile(lockPath, os.O_RDWR, 0o600)
 		if oerr != nil {
 			return fmt.Errorf("open writer lockfile %s: %w", lockPath, oerr)
@@ -213,8 +239,6 @@ func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
 			return fmt.Errorf("remove held lock marker %s: %w", heldPath, remErr)
 		}
 		return unlockAndClose(f)
-	} else if !errors.Is(serr, os.ErrNotExist) {
-		return fmt.Errorf("stat writer lockfile %s: %w", lockPath, serr)
 	}
 
 	if err := os.Remove(heldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -247,13 +271,33 @@ func (l *WriterLocker) Close() error {
 	return firstErr
 }
 
+func lstatRegularFile(path, label string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lstat %s %s: %w", label, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return true, fmt.Errorf("%s %s must not be a symlink", label, path)
+	}
+	if !info.Mode().IsRegular() {
+		return true, fmt.Errorf("%s %s is not a regular file", label, path)
+	}
+	return true, nil
+}
+
 func checkHeldMarker(heldPath string) error {
-	_, err := os.Stat(heldPath)
+	info, err := os.Lstat(heldPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("stat held lock marker %s: %w", heldPath, err)
+		return fmt.Errorf("lstat held lock marker %s: %w", heldPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: invalid held lock marker %s", ErrWriterLockHeld, heldPath)
 	}
 	runID := "unknown"
 	if raw, rerr := readFileBoundedDefault(heldPath, maxHeldMarkerBytes); rerr == nil {

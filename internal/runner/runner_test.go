@@ -1496,6 +1496,62 @@ func TestManagerClearHeldAndRoles(t *testing.T) {
 	}
 }
 
+func TestManagerRejectsUnsafeStateDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission test")
+	}
+	t.Parallel()
+
+	role := map[string]config.RoleConfig{
+		"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+	}
+	for _, bad := range []string{"rel/state", "/"} {
+		_, err := NewManager(Options{
+			Config: config.Config{StateDir: bad, Roles: role},
+			Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err == nil {
+			t.Fatalf("NewManager(state_dir=%q) succeeded, want error", bad)
+		}
+	}
+
+	base := t.TempDir()
+	openState := filepath.Join(base, "open-state")
+	if err := os.Mkdir(openState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	openMgr, err := NewManager(Options{
+		Config: config.Config{StateDir: openState, Roles: role},
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = openMgr.Close() })
+	if _, err := openMgr.Spawn(context.Background(), SpawnRequest{Role: "ok", Workdir: t.TempDir()}); err == nil {
+		t.Fatal("Spawn with 0755 state_dir succeeded, want error")
+	}
+
+	symState := filepath.Join(base, "sym-state")
+	if err := os.Symlink(t.TempDir(), symState); err != nil {
+		t.Fatal(err)
+	}
+	symMgr, err := NewManager(Options{
+		Config: config.Config{StateDir: symState, Roles: role},
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = symMgr.Close() })
+	if _, err := symMgr.Spawn(context.Background(), SpawnRequest{Role: "ok", Workdir: t.TempDir()}); err == nil {
+		t.Fatal("Spawn with symlinked state_dir succeeded, want error")
+	}
+}
+
 func TestManagerScoutBackendLifecycleAndPolicies(t *testing.T) {
 	workDir := t.TempDir()
 	stateDir := t.TempDir()

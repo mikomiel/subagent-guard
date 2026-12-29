@@ -109,11 +109,53 @@ function ancestorHashes(canonicalPath) {
   return hashes;
 }
 
+function checkPrivateDir(dirPath, label) {
+  let stat;
+  try {
+    stat = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { exists: false, error: null };
+    }
+    return { exists: false, error: err };
+  }
+  if (stat.isSymbolicLink()) {
+    return { exists: true, error: new Error(`${label} must not be a symlink`) };
+  }
+  if (!stat.isDirectory()) {
+    return { exists: true, error: new Error(`${label} must be a directory`) };
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    return { exists: true, error: new Error(`${label} owned by unexpected uid ${stat.uid}`) };
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    return {
+      exists: true,
+      error: new Error(`${label} has unsafe permissions ${(stat.mode & 0o777).toString(8)}`),
+    };
+  }
+  return { exists: true, error: null };
+}
+
 function listHeldMarkers(stateDir) {
   if (typeof stateDir !== "string" || !stateDir.trim()) {
     return { entries: [], error: null };
   }
   const locksDir = path.join(stateDir, "locks");
+  const stateCheck = checkPrivateDir(stateDir, "state_dir");
+  if (stateCheck.error) {
+    return { locksDir, entries: [], error: stateCheck.error };
+  }
+  if (!stateCheck.exists) {
+    return { locksDir, entries: [], error: null };
+  }
+  const locksCheck = checkPrivateDir(locksDir, "locks directory");
+  if (locksCheck.error) {
+    return { locksDir, entries: [], error: locksCheck.error };
+  }
+  if (!locksCheck.exists) {
+    return { locksDir, entries: [], error: null };
+  }
   try {
     const entries = fs.readdirSync(locksDir, { withFileTypes: true });
     return {

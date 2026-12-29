@@ -53,25 +53,44 @@ export function defaultStateDir() {
 }
 
 export function resolveBinaryPath(options = {}, env = process.env) {
-  const raw =
-    trimNonEmpty(options.binaryPath) ||
-    trimNonEmpty(env?.SUBAGENT_GUARD_BIN) ||
-    "subagent-guard";
-  assertNoNul("binaryPath", raw);
-  return raw;
+  const explicitOption = trimNonEmpty(options.binaryPath);
+  if (explicitOption) {
+    assertNoNul("binaryPath", explicitOption);
+    if (!path.isAbsolute(explicitOption)) {
+      throw new Error("SUBAGENT_CONFIG_ERROR: binaryPath must be an absolute path");
+    }
+    return explicitOption;
+  }
+
+  const explicitEnv = trimNonEmpty(env?.SUBAGENT_GUARD_BIN);
+  if (explicitEnv) {
+    assertNoNul("SUBAGENT_GUARD_BIN", explicitEnv);
+    if (!path.isAbsolute(explicitEnv)) {
+      throw new Error("SUBAGENT_CONFIG_ERROR: SUBAGENT_GUARD_BIN must be an absolute path");
+    }
+    return explicitEnv;
+  }
+
+  return "subagent-guard";
 }
 
-export function resolveConfigPath(options = {}, cwd = process.cwd(), env = process.env, homedir = os.homedir()) {
+export function resolveConfigPath(options = {}, _cwd = process.cwd(), env = process.env, homedir = os.homedir()) {
   const explicitOption = trimNonEmpty(options.configPath);
   if (explicitOption) {
     assertNoNul("configPath", explicitOption);
-    return path.resolve(cwd, explicitOption);
+    if (!path.isAbsolute(explicitOption)) {
+      throw new Error("SUBAGENT_CONFIG_ERROR: configPath must be an absolute path");
+    }
+    return path.normalize(explicitOption);
   }
 
   const explicitEnv = trimNonEmpty(env?.SUBAGENT_GUARD_CONFIG);
   if (explicitEnv) {
     assertNoNul("SUBAGENT_GUARD_CONFIG", explicitEnv);
-    return path.resolve(cwd, explicitEnv);
+    if (!path.isAbsolute(explicitEnv)) {
+      throw new Error("SUBAGENT_CONFIG_ERROR: SUBAGENT_GUARD_CONFIG must be an absolute path");
+    }
+    return path.normalize(explicitEnv);
   }
 
   const userConfig = path.join(homedir, ".config", "subagent-guard", "config.json");
@@ -103,11 +122,13 @@ export function resolveGuardStateDir(options = {}, cwd = process.cwd(), env = pr
       !Array.isArray(parsed) &&
       typeof parsed.state_dir === "string" &&
       parsed.state_dir.trim() &&
-      !parsed.state_dir.includes("\0")
+      !parsed.state_dir.includes("\0") &&
+      path.isAbsolute(parsed.state_dir)
     ) {
-      return path.isAbsolute(parsed.state_dir)
-        ? path.normalize(parsed.state_dir)
-        : path.resolve(cwd, parsed.state_dir);
+      const normalized = path.normalize(parsed.state_dir);
+      if (normalized !== path.parse(normalized).root && normalized !== "/") {
+        return normalized;
+      }
     }
   } catch {
     // Fall back to default state_dir when host config cannot be read.
@@ -130,8 +151,14 @@ function parseOptionalInt(field, raw, fallback, minVal, maxVal) {
   return raw;
 }
 
-export function loadOperatorConfig(configPath, cwd = process.cwd()) {
+export function loadOperatorConfig(configPath, _cwd = process.cwd()) {
+  if (typeof configPath !== "string" || !configPath.trim()) {
+    throw new Error("SUBAGENT_CONFIG_ERROR: configPath must be an absolute path");
+  }
   assertNoNul("configPath", configPath);
+  if (!path.isAbsolute(configPath)) {
+    throw new Error("SUBAGENT_CONFIG_ERROR: configPath must be an absolute path");
+  }
 
   let stat;
   try {
@@ -171,9 +198,14 @@ export function loadOperatorConfig(configPath, cwd = process.cwd()) {
       throw new Error("SUBAGENT_CONFIG_ERROR: state_dir must be a non-empty string");
     }
     assertNoNul("state_dir", parsed.state_dir);
-    stateDir = path.isAbsolute(parsed.state_dir)
-      ? path.normalize(parsed.state_dir)
-      : path.resolve(cwd, parsed.state_dir);
+    if (!path.isAbsolute(parsed.state_dir)) {
+      throw new Error("SUBAGENT_CONFIG_ERROR: state_dir must be an absolute path");
+    }
+    const normalized = path.normalize(parsed.state_dir);
+    if (normalized === path.parse(normalized).root || normalized === "/") {
+      throw new Error('SUBAGENT_CONFIG_ERROR: state_dir must not be "/"');
+    }
+    stateDir = normalized;
   }
 
   if (!parsed.roles || typeof parsed.roles !== "object" || Array.isArray(parsed.roles)) {

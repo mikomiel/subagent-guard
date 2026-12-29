@@ -270,6 +270,10 @@ func NewManager(opts Options) (*Manager, error) {
 		now = time.Now
 	}
 	stateDir := cfg.EffectiveStateDir()
+	if strings.TrimSpace(stateDir) == "" || strings.ContainsRune(stateDir, '\x00') || !filepath.IsAbs(stateDir) || filepath.Clean(stateDir) == "/" {
+		return nil, fmt.Errorf("state_dir %q must be an absolute non-root path", stateDir)
+	}
+	stateDir = filepath.Clean(stateDir)
 	grace := time.Duration(cfg.GracePeriodMS) * time.Millisecond
 	return &Manager{
 		cfg:        cfg,
@@ -384,10 +388,10 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		return JobSnapshot{}, err
 	}
 	runDir := filepath.Join(m.stateDir, "runs", runID)
-	if err := ensurePrivateDir(m.stateDir); err != nil {
+	if err := sandbox.EnsurePrivateDir(m.stateDir); err != nil {
 		return JobSnapshot{}, err
 	}
-	if err := ensurePrivateDir(filepath.Join(m.stateDir, "runs")); err != nil {
+	if err := sandbox.EnsurePrivateDir(filepath.Join(m.stateDir, "runs")); err != nil {
 		return JobSnapshot{}, err
 	}
 	if err := os.Mkdir(runDir, 0o700); err != nil {
@@ -1276,13 +1280,6 @@ func copySessionFile(src, dst string) (err error) {
 
 	if _, err := io.Copy(out, io.LimitReader(in, maxSessionBytes+1)); err != nil {
 		return fmt.Errorf("copy session: %w", err)
-	}
-	return nil
-}
-
-func ensurePrivateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create state directory: %w", err)
 	}
 	return nil
 }

@@ -39,7 +39,9 @@ unbounded memory growth or orphaned process trees.
 `config.LoadFile` and `config.Parse` read bounded JSON (`<= 1 MiB`) using Go
 1.27's `encoding/json/v2` with `RejectUnknownMembers(true)` and duplicate-key
 rejection. Negative integer values and explicit `null` values are rejected
-before defaults apply for `0`. Role executables come strictly from operator
+before defaults apply for `0`. `state_dir`, `hooks.pre_start`, and
+`hooks.post_exit` must be absolute non-root paths. Role executables come
+strictly from operator
 configuration ([examples/subagent-guard.json](../examples/subagent-guard.json)),
 never from caller prompts.
 
@@ -136,8 +138,13 @@ inside a read-only sandbox mount such as `/usr`, `/usr/local`, or
   at `<runDir>/stage/models.json` (`0600`, mounted read-only at
   `$PI_CODING_AGENT_DIR/models.json`). Deletes the stage directory
   during teardown.
-- **Single-writer locking (`lock.go`, `lock_unix.go`, `lock_other.go`)**:
-  Tracks active canonical workspace paths in-memory and locks a `0600` SHA-256
+- **Single-writer locking (`lock.go`, `lock_unix.go`, `lock_other.go`, `privdir.go`)**:
+  `EnsurePrivateDir` validates that `state_dir`, `runs/`, and `locks/` are
+  absolute non-root, non-symlink directories owned by the effective user (on
+  Unix) with no group/other permission bits, creating missing targets at `0700`
+  and failing closed on pre-existing unsafe directories without chmodding them.
+  Tracks active canonical workspace paths in-memory, rejects symlinked lock or
+  hold files, and locks a `0600` SHA-256
   lockfile with non-blocking `flock` on Unix (fail-closed on non-Unix).
   Readonly roles take no lock. Unproven exits call `Hold(runID)` to persist a
   durable `0600` `<key>.held.json` marker so future supervisor instances keep
