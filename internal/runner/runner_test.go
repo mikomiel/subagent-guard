@@ -1046,6 +1046,62 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 	}
 }
 
+func TestManagerClearHeldAndRoles(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux setsid")
+	}
+	t.Parallel()
+
+	workDir := t.TempDir()
+	stateDir := t.TempDir()
+	cfg := config.Config{
+		MaxConcurrent:  2,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 1024,
+		GracePeriodMS:  200,
+		StateDir:       stateDir,
+		Roles: map[string]config.RoleConfig{
+			"writer": {
+				Backend:   "command",
+				Command:   []string{"/bin/sh", "-c", "sleep 2"},
+				Readonly:  false,
+				Tools:     []string{"read"},
+				MaxHeapMB: 64,
+				TimeoutS:  10,
+			},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	roles := mgr.Roles()
+	r := roles["writer"]
+	r.Tools[0] = "mutated"
+	if mgr.Roles()["writer"].Tools[0] != "read" {
+		t.Fatal("Manager.Roles() leaked mutable slice")
+	}
+
+	active, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "writer", Workdir: workDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ClearHeld(workDir); !errors.Is(err, sandbox.ErrWriterLockHeld) {
+		t.Fatalf("ClearHeld while live writer active: err=%v, want ErrWriterLockHeld", err)
+	}
+	if _, err := mgr.Stop(active.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ClearHeld(workDir); err != nil {
+		t.Fatalf("ClearHeld after stop error = %v", err)
+	}
+}
+
 func FuzzStreamReducer(f *testing.F) {
 	f.Add([]byte(`{"type":"message_end","message":{"role":"assistant","content":"hi"}}` + "\n"))
 	f.Add([]byte(`{"type":"tool_execution_start","tool":"grep"}` + "\n"))

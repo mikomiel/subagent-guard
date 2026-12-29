@@ -943,6 +943,68 @@ func (m *Manager) Close() error {
 	return m.locker.Close()
 }
 
+// ClearHeld removes a durable unproven-exit .held.json marker for workdir after
+// verifying that no live writable run in this Manager owns that directory.
+func (m *Manager) ClearHeld(workdir string) error {
+	if strings.TrimSpace(workdir) == "" {
+		return errors.New("workdir is required")
+	}
+	canonTarget, err := canonWorkdirBestEffort(workdir)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	for _, mr := range m.runs {
+		mr.mu.Lock()
+		active := mr.active
+		readonly := mr.snap.Sandbox.Readonly
+		runDir := mr.snap.Workdir
+		runID := mr.snap.RunID
+		mr.mu.Unlock()
+		if !active || readonly {
+			continue
+		}
+		canonRun, cerr := canonWorkdirBestEffort(runDir)
+		if cerr == nil && canonRun == canonTarget {
+			m.mu.Unlock()
+			return fmt.Errorf("%w: live writable run %s is active in %s", sandbox.ErrWriterLockHeld, runID, canonTarget)
+		}
+	}
+	m.mu.Unlock()
+	return m.locker.ClearHeld(m.stateDir, workdir)
+}
+
+// Roles returns a defensive copy of the configured worker roles.
+func (m *Manager) Roles() map[string]config.RoleConfig {
+	out := make(map[string]config.RoleConfig, len(m.cfg.Roles))
+	for name, role := range m.cfg.Roles {
+		cloned := role
+		cloned.Command = slices.Clone(role.Command)
+		cloned.Tools = slices.Clone(role.Tools)
+		cloned.EnvAllowlist = slices.Clone(role.EnvAllowlist)
+		if role.AllowNetwork != nil {
+			v := *role.AllowNetwork
+			cloned.AllowNetwork = &v
+		}
+		out[name] = cloned
+	}
+	return out
+}
+
+func canonWorkdirBestEffort(workdir string) (string, error) {
+	abs, err := filepath.Abs(workdir)
+	if err != nil {
+		return "", fmt.Errorf("resolve workdir: %w", err)
+	}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return filepath.Clean(resolved), nil
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return "", fmt.Errorf("resolve workdir: %w", rerr)
+	}
+	return filepath.Clean(abs), nil
+}
+
 func (mr *managedRun) persistFailure() error {
 	mr.mu.Lock()
 	defer mr.mu.Unlock()
