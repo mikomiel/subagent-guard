@@ -106,7 +106,9 @@ For local inference servers on the same host, loopback `http://127.0.0.1`,
   rejected on `pi` and `command` roles.
 - At runtime, `runner.Manager` fails closed if the role sets
   `allow_network: false`, if `sandbox.enabled` is `true` without effective
-  `allow_network: true`, or if `api_key_env` is unset or empty.
+  `allow_network: true`, or if `api_key_env` is configured (non-empty) and the
+  named environment variable is unset or empty. Omitting `api_key_env` permits
+  unauthenticated endpoints (such as local loopback servers).
 - `api_key_env` is resolved from `Options.BaseEnv` first (an explicit empty
   entry fails closed without falling back to host env), then process env.
 
