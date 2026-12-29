@@ -19,12 +19,12 @@ type GitPaths struct {
 	CommonDir    string
 }
 
-// ExternalROPaths returns deduplicated linked-worktree Git directories outside workdir.
-func (g GitPaths) ExternalROPaths(workdir string) []string {
+// AllROPaths returns deduplicated linked-worktree Git directories (both inside and outside workdir).
+func (g GitPaths) AllROPaths() []string {
 	seen := make(map[string]struct{}, 2)
 	out := make([]string, 0, 2)
 	for _, p := range []string{g.GitDir, g.CommonDir} {
-		if p == "" || isWithin(p, workdir) {
+		if p == "" {
 			continue
 		}
 		if _, dup := seen[p]; dup {
@@ -36,7 +36,19 @@ func (g GitPaths) ExternalROPaths(workdir string) []string {
 	return out
 }
 
-func resolveGitPaths(canonWork string, p *Planner) (GitPaths, error) {
+// ExternalROPaths returns deduplicated linked-worktree Git directories outside workdir.
+func (g GitPaths) ExternalROPaths(workdir string) []string {
+	out := make([]string, 0, 2)
+	for _, p := range g.AllROPaths() {
+		if isWithin(p, workdir) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func resolveGitPaths(canonWork string, forbidden []string, p *Planner) (GitPaths, error) {
 	dotGit := filepath.Join(canonWork, ".git")
 	info, err := p.lstat(dotGit)
 	if err != nil {
@@ -69,6 +81,12 @@ func resolveGitPaths(canonWork string, p *Planner) (GitPaths, error) {
 	resolvedGitDir, err := resolveExistingDir(gitDirTarget, p)
 	if err != nil {
 		return GitPaths{}, fmt.Errorf("%w: gitdir %q: %v", ErrInvalidGitPointer, gitDirTarget, err)
+	}
+	if err := validateGitTargetDir("gitdir", resolvedGitDir, canonWork, forbidden, p); err != nil {
+		return GitPaths{}, err
+	}
+	if err := requireGitDirMarkers(resolvedGitDir, false, p); err != nil {
+		return GitPaths{}, err
 	}
 
 	gp := GitPaths{
@@ -103,8 +121,51 @@ func resolveGitPaths(canonWork string, p *Planner) (GitPaths, error) {
 	if err != nil {
 		return GitPaths{}, fmt.Errorf("%w: commondir %q: %v", ErrInvalidGitPointer, commonTarget, err)
 	}
+	if err := validateGitTargetDir("commondir", resolvedCommon, canonWork, forbidden, p); err != nil {
+		return GitPaths{}, err
+	}
+	if err := requireGitDirMarkers(resolvedCommon, true, p); err != nil {
+		return GitPaths{}, err
+	}
 	gp.CommonDir = resolvedCommon
 	return gp, nil
+}
+
+func validateGitTargetDir(label, target, canonWork string, forbidden []string, p *Planner) error {
+	if err := p.checkSafeDirectory(target); err != nil {
+		return fmt.Errorf("%w: %s %q: %v", ErrInvalidGitPointer, label, target, err)
+	}
+	for _, f := range forbidden {
+		if f != "" && pathsOverlap(target, f) {
+			return fmt.Errorf("%w: %s %q overlaps protected path %q", ErrInvalidGitPointer, label, target, f)
+		}
+	}
+	if isWithin(canonWork, target) {
+		return fmt.Errorf("%w: %s %q must not equal or contain workdir %q", ErrInvalidGitPointer, label, target, canonWork)
+	}
+	return nil
+}
+
+func requireGitDirMarkers(dir string, requireObjects bool, p *Planner) error {
+	headPath := filepath.Join(dir, "HEAD")
+	headInfo, err := p.lstat(headPath)
+	if err != nil || !headInfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is missing regular HEAD file", ErrInvalidGitPointer, dir)
+	}
+	objInfo, objErr := p.lstat(filepath.Join(dir, "objects"))
+	hasObjects := objErr == nil && objInfo.IsDir()
+	if requireObjects {
+		if !hasObjects {
+			return fmt.Errorf("%w: commondir %s is missing objects directory", ErrInvalidGitPointer, dir)
+		}
+		return nil
+	}
+	commonInfo, commonErr := p.lstat(filepath.Join(dir, "commondir"))
+	hasCommonFile := commonErr == nil && commonInfo.Mode().IsRegular()
+	if !hasObjects && !hasCommonFile {
+		return fmt.Errorf("%w: gitdir %s must contain objects directory or regular commondir file", ErrInvalidGitPointer, dir)
+	}
+	return nil
 }
 
 func parseGitDirPointer(content string) (string, error) {

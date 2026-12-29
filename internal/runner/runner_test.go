@@ -975,33 +975,41 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 		}
 	})
 	holdWork := t.TempDir()
-	holdMgr, err := NewManager(Options{
-		Config: config.Config{
-			MaxConcurrent:  2,
-			MinAvailableMB: 64,
-			MaxOutputBytes: 1024,
-			GracePeriodMS:  200,
-			StateDir:       t.TempDir(),
-			Hooks:          config.HooksConfig{PostExit: postOK, TimeoutS: 5},
-			Roles: map[string]config.RoleConfig{
-				"esc": {
-					Backend: "command",
-					Command: []string{
-						"/bin/sh", "-c",
-						fmt.Sprintf(`setsid sh -c 'echo $$ >"%s.new"; mv "%s.new" "%s"; exec sleep 60' & while [ ! -e "%s" ]; do sleep 0.01; done; echo ok`, pidFile, pidFile, pidFile, pidFile),
-					},
-					Readonly:  false,
-					MaxHeapMB: 64,
-					TimeoutS:  10,
+	holdState := t.TempDir()
+	holdCfg := config.Config{
+		MaxConcurrent:  2,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 1024,
+		GracePeriodMS:  200,
+		StateDir:       holdState,
+		Hooks:          config.HooksConfig{PostExit: postOK, TimeoutS: 5},
+		Roles: map[string]config.RoleConfig{
+			"esc": {
+				Backend: "command",
+				Command: []string{
+					"/bin/sh", "-c",
+					fmt.Sprintf(`setsid sh -c 'echo $$ >"%s.new"; mv "%s.new" "%s"; exec sleep 60' & while [ ! -e "%s" ]; do sleep 0.01; done; echo ok`, pidFile, pidFile, pidFile, pidFile),
 				},
+				Readonly:  false,
+				MaxHeapMB: 64,
+				TimeoutS:  10,
+			},
+			"ok": {
+				Backend:   "command",
+				Command:   []string{"/bin/true"},
+				Readonly:  false,
+				MaxHeapMB: 64,
+				TimeoutS:  10,
 			},
 		},
-		Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	}
+	holdMgr, err := NewManager(Options{
+		Config: holdCfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = holdMgr.Close() }()
 
 	usnap, _ := holdMgr.RunSync(context.Background(), SpawnRequest{Role: "esc", Workdir: holdWork})
 	if usnap.ExitState != procgroup.ExitUnproven || !usnap.Hooks.TeardownHeld || usnap.Hooks.PostExit != hooks.StatusHeldUnprov {
@@ -1012,6 +1020,29 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 	}
 	if _, err := holdMgr.Spawn(context.Background(), SpawnRequest{Role: "esc", Workdir: holdWork}); !errors.Is(err, sandbox.ErrWriterLockHeld) {
 		t.Fatalf("expected writer lock still held after unproven exit, got %v", err)
+	}
+	if err := holdMgr.Close(); err != nil {
+		t.Fatalf("holdMgr.Close() error = %v", err)
+	}
+
+	// Fresh Manager with same StateDir must still refuse writes due to durable .held.json.
+	holdMgr2, err := NewManager(Options{
+		Config: holdCfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holdMgr2.Close() }()
+	if _, err := holdMgr2.Spawn(context.Background(), SpawnRequest{Role: "ok", Workdir: holdWork}); !errors.Is(err, sandbox.ErrWriterLockHeld) {
+		t.Fatalf("expected durable hold to block fresh Manager, got %v", err)
+	}
+	if err := sandbox.NewWriterLocker().ClearHeld(holdState, holdWork); err != nil {
+		t.Fatalf("ClearHeld() error = %v", err)
+	}
+	okSnap, okErr := holdMgr2.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: holdWork})
+	if okErr != nil || okSnap.State != StateCompleted {
+		t.Fatalf("expected writer after ClearHeld to succeed: err=%v snap=%+v", okErr, okSnap)
 	}
 }
 

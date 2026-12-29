@@ -7,7 +7,8 @@
   "sandbox": {
     "enabled": true,
     "fallback": "fail",
-    "allow_network": false
+    "allow_network": false,
+    "allowed_workdir_roots": []
   },
   "hooks": {
     "timeout_s": 30

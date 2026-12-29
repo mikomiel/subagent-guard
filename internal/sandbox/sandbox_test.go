@@ -216,6 +216,15 @@ func TestPlannerLinkedWorktreeAndFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.MkdirAll(filepath.Join(commonDir, "objects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(commonDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("0123456789abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(workDir, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -389,8 +398,10 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	if _, err := locker.Acquire(stateDir, aliasWork, false); !errors.Is(err, ErrWriterLockHeld) {
 		t.Fatalf("symlink alias writer Acquire() error = %v, want ErrWriterLockHeld", err)
 	}
-	// Hold keeps the lock reserved even if Release is called.
-	w1.Hold()
+	// Hold keeps the lock reserved even if Release is called, and survives Close() via .held.json.
+	if err := w1.Hold("run-unproven-1"); err != nil {
+		t.Fatalf("Hold() error = %v", err)
+	}
 	if err := w1.Release(); err != nil {
 		t.Fatalf("Release after Hold error = %v", err)
 	}
@@ -400,15 +411,245 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	if err := locker.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	// After Close, a new writer acquires cleanly.
-	w2, err := locker.Acquire(stateDir, realWork, false)
+	// A fresh WriterLocker still refuses writes until ClearHeld is invoked.
+	locker2 := NewWriterLocker()
+	defer func() { _ = locker2.Close() }()
+	if _, err := locker2.Acquire(stateDir, realWork, false); !errors.Is(err, ErrWriterLockHeld) {
+		t.Fatalf("expected durable hold to block fresh WriterLocker, got %v", err)
+	}
+	if err := locker2.ClearHeld(stateDir, realWork); err != nil {
+		t.Fatalf("ClearHeld() error = %v", err)
+	}
+	// After ClearHeld, a new writer acquires cleanly.
+	w2, err := locker2.Acquire(stateDir, realWork, false)
 	if err != nil {
-		t.Fatalf("post-Close Acquire() error = %v", err)
+		t.Fatalf("post-ClearHeld Acquire() error = %v", err)
 	}
 	if err := w2.Release(); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(GitPaths{}.ExternalROPaths(realWork), []string{}) {
 		t.Fatal("expected empty external RO paths")
+	}
+}
+
+func TestPlannerGitPointerSecurityAndInWorkdirOverlay(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	stageDir := filepath.Join(stateDir, "stage")
+	childDir := filepath.Join(stateDir, "child")
+	nonGitDir := filepath.Join(tmp, "plain-dir")
+	for _, d := range []string{stageDir, childDir, nonGitDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &Planner{
+		TargetOS:    "linux",
+		LookPath:    func(string) (string, error) { return "/usr/bin/bwrap", nil },
+		UserHomeDir: func() (string, error) { return filepath.Join(tmp, "userhome"), nil },
+		Stat: func(path string) (os.FileInfo, error) {
+			if path == "/usr" {
+				return fakeInfo{name: "usr", mode: fs.ModeDir | 0o755}, nil
+			}
+			if strings.HasPrefix(path, "/etc/") || path == "/usr/local" {
+				return nil, os.ErrNotExist
+			}
+			return os.Stat(path)
+		},
+		Lstat: func(path string) (os.FileInfo, error) {
+			if path == "/bin" || path == "/sbin" || path == "/lib" || path == "/lib64" {
+				return nil, os.ErrNotExist
+			}
+			return os.Lstat(path)
+		},
+	}
+
+	// Malicious .git pointers must fail closed with ErrInvalidGitPointer.
+	ancestor := filepath.Join(tmp, "anc")
+	nestedWork := filepath.Join(ancestor, "sub")
+	if err := os.MkdirAll(nestedWork, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		work   string
+		target string
+	}{
+		{name: "root", work: filepath.Join(tmp, "w-root"), target: "/"},
+		{name: "state dir", work: filepath.Join(tmp, "w-state"), target: stateDir},
+		{name: "non-git dir", work: filepath.Join(tmp, "w-nongit"), target: nonGitDir},
+		{name: "ancestor of workdir", work: nestedWork, target: ancestor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.MkdirAll(tc.work, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tc.work, ".git"), []byte("gitdir: "+tc.target+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := p.Plan(PlanRequest{
+				Sandbox:    config.SandboxConfig{Enabled: true, Fallback: "fail"},
+				Role:       config.RoleConfig{Backend: "command", Readonly: false, MaxHeapMB: 128},
+				Workdir:    tc.work,
+				StateDir:   stateDir,
+				StageDir:   stageDir,
+				ChildDir:   childDir,
+				WorkerArgv: []string{"/bin/true"},
+			})
+			if !errors.Is(err, ErrInvalidGitPointer) {
+				t.Fatalf("%s: got err=%v, want ErrInvalidGitPointer", tc.name, err)
+			}
+		})
+	}
+
+	// In-workdir gitdir and commondir MUST be overlaid RO after --bind canonWork canonWork.
+	inWork := filepath.Join(tmp, "in-work")
+	inGitData := filepath.Join(inWork, ".git-data")
+	inCommon := filepath.Join(inWork, ".git-common")
+	for _, d := range []string{inGitData, filepath.Join(inCommon, "objects")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(inCommon, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inGitData, "HEAD"), []byte("abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inGitData, "commondir"), []byte("../.git-common\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inWork, ".git"), []byte("gitdir: .git-data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := p.Plan(PlanRequest{
+		Sandbox:    config.SandboxConfig{Enabled: true, Fallback: "fail"},
+		Role:       config.RoleConfig{Backend: "command", Readonly: false, MaxHeapMB: 128},
+		Workdir:    inWork,
+		StateDir:   stateDir,
+		StageDir:   stageDir,
+		ChildDir:   childDir,
+		WorkerArgv: []string{"/bin/true"},
+	})
+	if err != nil {
+		t.Fatalf("in-workdir gitdir Plan() error = %v", err)
+	}
+	bindIdx := seqIndex(plan.Argv, "--bind", inWork, inWork)
+	for _, ro := range []string{filepath.Join(inWork, ".git"), inGitData, inCommon} {
+		idx := seqIndex(plan.Argv, "--ro-bind", ro, ro)
+		if idx <= bindIdx {
+			t.Fatalf("expected %s RO overlay after workspace bind (bind=%d idx=%d): %v", ro, bindIdx, idx, plan.Argv)
+		}
+	}
+}
+
+func TestPlannerWorkdirSafetyAllowedRootsAndNestedROBinds(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	allowedRoot := filepath.Join(tmp, "allowed")
+	insideWork := filepath.Join(allowedRoot, "repo")
+	outsideWork := filepath.Join(tmp, "outside")
+	stateParent := filepath.Join(tmp, "parent-of-state")
+	stateDir := filepath.Join(stateParent, "state")
+	stageDir := filepath.Join(stateDir, "stage")
+	childDir := filepath.Join(stateDir, "child")
+	nestedRO := filepath.Join(insideWork, "locked-sub")
+	for _, d := range []string{insideWork, outsideWork, stageDir, childDir, nestedRO} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := &Planner{
+		TargetOS:    "linux",
+		LookPath:    func(string) (string, error) { return "/usr/bin/bwrap", nil },
+		UserHomeDir: func() (string, error) { return filepath.Join(tmp, "userhome"), nil },
+		Stat: func(path string) (os.FileInfo, error) {
+			switch path {
+			case "/usr", "/tmp", "/etc":
+				return fakeInfo{name: filepath.Base(path), mode: fs.ModeDir | 0o755}, nil
+			}
+			if strings.HasPrefix(path, "/etc/") || path == "/usr/local" {
+				return nil, os.ErrNotExist
+			}
+			return os.Stat(path)
+		},
+		Lstat: func(path string) (os.FileInfo, error) {
+			if path == "/bin" || path == "/sbin" || path == "/lib" || path == "/lib64" {
+				return nil, os.ErrNotExist
+			}
+			return os.Lstat(path)
+		},
+	}
+
+	// Readonly role rejects forbidden roots and state overlap (including ancestor of stateDir).
+	for _, bad := range []string{"/", "/tmp", "/etc", stateDir, stateParent} {
+		_, err := p.Plan(PlanRequest{
+			Sandbox:    config.SandboxConfig{Enabled: true, Fallback: "fail"},
+			Role:       config.RoleConfig{Backend: "command", Readonly: true, MaxHeapMB: 128},
+			Workdir:    bad,
+			StateDir:   stateDir,
+			StageDir:   stageDir,
+			ChildDir:   childDir,
+			WorkerArgv: []string{"/bin/true"},
+		})
+		if !errors.Is(err, ErrInvalidWorkdir) {
+			t.Fatalf("readonly workdir %q: got err=%v, want ErrInvalidWorkdir", bad, err)
+		}
+	}
+
+	// AllowedWorkdirRoots allows inside and rejects outside.
+	sbCfg := config.SandboxConfig{
+		Enabled:             true,
+		Fallback:            "fail",
+		AllowedWorkdirRoots: []string{allowedRoot},
+		ReadOnlyBinds:       []string{nestedRO},
+	}
+	plan, err := p.Plan(PlanRequest{
+		Sandbox:    sbCfg,
+		Role:       config.RoleConfig{Backend: "command", Readonly: false, MaxHeapMB: 128},
+		Workdir:    insideWork,
+		StateDir:   stateDir,
+		StageDir:   stageDir,
+		ChildDir:   childDir,
+		WorkerArgv: []string{"/bin/true"},
+	})
+	if err != nil {
+		t.Fatalf("inside allowed root Plan() error = %v", err)
+	}
+	bindIdx := seqIndex(plan.Argv, "--bind", insideWork, insideWork)
+	nestedIdx := seqIndex(plan.Argv, "--ro-bind", nestedRO, nestedRO)
+	if bindIdx < 0 || nestedIdx <= bindIdx {
+		t.Fatalf("expected nested read_only_bind after workspace bind (bind=%d nested=%d): %v", bindIdx, nestedIdx, plan.Argv)
+	}
+
+	if _, err := p.Plan(PlanRequest{
+		Sandbox:    sbCfg,
+		Role:       config.RoleConfig{Backend: "command", Readonly: true, MaxHeapMB: 128},
+		Workdir:    outsideWork,
+		StateDir:   stateDir,
+		StageDir:   stageDir,
+		ChildDir:   childDir,
+		WorkerArgv: []string{"/bin/true"},
+	}); !errors.Is(err, ErrWorkdirNotAllowed) {
+		t.Fatalf("outside allowed root: got err=%v, want ErrWorkdirNotAllowed", err)
+	}
+
+	// Ancestor read_only_bind is rejected for writable role.
+	if _, err := p.Plan(PlanRequest{
+		Sandbox:    config.SandboxConfig{Enabled: true, Fallback: "fail", ReadOnlyBinds: []string{allowedRoot}},
+		Role:       config.RoleConfig{Backend: "command", Readonly: false, MaxHeapMB: 128},
+		Workdir:    insideWork,
+		StateDir:   stateDir,
+		StageDir:   stageDir,
+		ChildDir:   childDir,
+		WorkerArgv: []string{"/bin/true"},
+	}); !errors.Is(err, ErrInvalidWorkdir) {
+		t.Fatalf("ancestor read_only_bind for writer: got err=%v, want ErrInvalidWorkdir", err)
 	}
 }

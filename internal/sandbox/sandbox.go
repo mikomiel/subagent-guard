@@ -30,6 +30,8 @@ var (
 	ErrInvalidGitPointer = errors.New("invalid git pointer")
 	// ErrInvalidWorkdir indicates the workspace path violates sandbox safety rules.
 	ErrInvalidWorkdir = errors.New("invalid sandbox workdir")
+	// ErrWorkdirNotAllowed indicates the workspace is outside sandbox.allowed_workdir_roots.
+	ErrWorkdirNotAllowed = errors.New("workdir is outside allowed_workdir_roots")
 
 	fixedEnvKeys = map[string]bool{
 		"PATH":                true,
@@ -53,6 +55,7 @@ type Planner struct {
 	Readlink     func(string) (string, error)
 	EvalSymlinks func(string) (string, error)
 	ReadFile     func(string, int64) ([]byte, error)
+	UserHomeDir  func() (string, error)
 }
 
 // PlanRequest specifies one confined worker launch to plan.
@@ -127,6 +130,30 @@ func (p *Planner) readBounded(path string, limit int64) ([]byte, error) {
 	return readFileBoundedDefault(path, limit)
 }
 
+func (p *Planner) userHomeDir() (string, error) {
+	if p != nil && p.UserHomeDir != nil {
+		return p.UserHomeDir()
+	}
+	return os.UserHomeDir()
+}
+
+func (p *Planner) checkSafeDirectory(path string) error {
+	clean := filepath.Clean(path)
+	if config.IsUnsafeWorkdirPath(clean) {
+		return fmt.Errorf("path %q is a forbidden root or system directory", clean)
+	}
+	if home, err := p.userHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cleanHome := filepath.Clean(home)
+		if clean == cleanHome {
+			return fmt.Errorf("path %q must not be the user home directory", clean)
+		}
+		if resolvedHome, rerr := p.evalSymlinks(cleanHome); rerr == nil && clean == filepath.Clean(resolvedHome) {
+			return fmt.Errorf("path %q must not be the user home directory", clean)
+		}
+	}
+	return nil
+}
+
 // Plan validates prerequisites and returns a fail-closed Bubblewrap argv.
 func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 	if p.targetOS() != "linux" {
@@ -155,16 +182,30 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 	if err != nil {
 		return Plan{}, fmt.Errorf("%w: state dir: %v", ErrInvalidWorkdir, err)
 	}
-	if !req.Role.Readonly {
-		if canonWork == "/" {
-			return Plan{}, fmt.Errorf("%w: writable workdir must not be \"/\"", ErrInvalidWorkdir)
-		}
-		if canonState != "" && pathsOverlap(canonWork, canonState) {
-			return Plan{}, fmt.Errorf("%w: writable workdir %q overlaps state dir %q", ErrInvalidWorkdir, canonWork, canonState)
-		}
+	canonStage, err := p.canonicalizeMaybeMissing(req.StageDir)
+	if err != nil {
+		return Plan{}, fmt.Errorf("%w: stage dir: %v", ErrInvalidWorkdir, err)
+	}
+	canonChild, err := p.canonicalizeMaybeMissing(req.ChildDir)
+	if err != nil {
+		return Plan{}, fmt.Errorf("%w: child dir: %v", ErrInvalidWorkdir, err)
 	}
 
-	gitPaths, err := resolveGitPaths(canonWork, p)
+	// Enforce workdir safety bounds for ALL roles (readonly and writable).
+	if err := p.checkSafeDirectory(canonWork); err != nil {
+		return Plan{}, fmt.Errorf("%w: %v", ErrInvalidWorkdir, err)
+	}
+	protected := []string{canonState, canonStage, canonChild}
+	for _, prot := range protected {
+		if prot != "" && pathsOverlap(canonWork, prot) {
+			return Plan{}, fmt.Errorf("%w: workdir %q overlaps protected path %q", ErrInvalidWorkdir, canonWork, prot)
+		}
+	}
+	if err := p.checkAllowedWorkdirRoots(canonWork, req.Sandbox.AllowedWorkdirRoots); err != nil {
+		return Plan{}, err
+	}
+
+	gitPaths, err := resolveGitPaths(canonWork, protected, p)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -229,45 +270,42 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 		}
 	}
 
-	seenExtra := make(map[string]struct{}, len(req.Sandbox.ReadOnlyBinds))
-	for _, bind := range req.Sandbox.ReadOnlyBinds {
-		if !filepath.IsAbs(bind) {
-			return Plan{}, fmt.Errorf("%w: read_only_bind %q must be absolute", ErrInvalidWorkdir, bind)
-		}
-		if _, serr := p.stat(bind); serr != nil {
-			return Plan{}, fmt.Errorf("%w: read_only_bind %q: %v", ErrSandboxUnavailable, bind, serr)
-		}
-		resolved, eerr := p.evalSymlinks(bind)
-		if eerr != nil {
-			return Plan{}, fmt.Errorf("%w: resolve read_only_bind %q: %v", ErrSandboxUnavailable, bind, eerr)
-		}
-		resolved = filepath.Clean(resolved)
-		if resolved == "/" || (canonState != "" && pathsOverlap(resolved, canonState)) {
-			return Plan{}, fmt.Errorf("%w: read_only_bind %q is unsafe", ErrInvalidWorkdir, resolved)
-		}
-		if _, dup := seenExtra[resolved]; dup {
-			continue
-		}
-		seenExtra[resolved] = struct{}{}
+	preBinds, nestedBinds, err := p.partitionReadOnlyBinds(req.Sandbox.ReadOnlyBinds, canonWork, protected, req.Role.Readonly)
+	if err != nil {
+		return Plan{}, err
+	}
+	for _, resolved := range preBinds {
 		argv = append(argv, "--ro-bind", resolved, resolved)
 	}
 
 	argv = append(
 		argv,
-		"--ro-bind", filepath.Clean(req.StageDir), ContainerAgentDir,
-		"--bind", filepath.Clean(req.ChildDir), ContainerRunDir,
+		"--ro-bind", canonStage, ContainerAgentDir,
+		"--bind", canonChild, ContainerRunDir,
 	)
 
 	if req.Role.Readonly {
 		argv = append(argv, "--ro-bind", canonWork, canonWork)
+		for _, gp := range gitPaths.ExternalROPaths(canonWork) {
+			argv = append(argv, "--ro-bind", gp, gp)
+		}
 	} else {
 		argv = append(argv, "--bind", canonWork, canonWork)
+		seenRO := make(map[string]struct{})
 		if gitPaths.DotGitPath != "" {
+			seenRO[gitPaths.DotGitPath] = struct{}{}
 			argv = append(argv, "--ro-bind", gitPaths.DotGitPath, gitPaths.DotGitPath)
 		}
-	}
-	for _, gp := range gitPaths.ExternalROPaths(canonWork) {
-		argv = append(argv, "--ro-bind", gp, gp)
+		for _, gp := range gitPaths.AllROPaths() {
+			if _, dup := seenRO[gp]; dup {
+				continue
+			}
+			seenRO[gp] = struct{}{}
+			argv = append(argv, "--ro-bind", gp, gp)
+		}
+		for _, resolved := range nestedBinds {
+			argv = append(argv, "--ro-bind", resolved, resolved)
+		}
 	}
 
 	innerArgv := slices.Clone(req.WorkerArgv)
@@ -285,6 +323,66 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 		BwrapPath:    bwrapBin,
 		GitPaths:     gitPaths,
 	}, nil
+}
+
+func (p *Planner) checkAllowedWorkdirRoots(canonWork string, roots []string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	for _, root := range roots {
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("%w: allowed_workdir_root %q must be absolute", ErrInvalidWorkdir, root)
+		}
+		resolved, err := resolveExistingDir(root, p)
+		if err != nil {
+			return fmt.Errorf("%w: allowed_workdir_root %q: %v", ErrInvalidWorkdir, root, err)
+		}
+		if err := p.checkSafeDirectory(resolved); err != nil {
+			return fmt.Errorf("%w: allowed_workdir_root %q: %v", ErrInvalidWorkdir, resolved, err)
+		}
+		if isWithin(canonWork, resolved) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q", ErrWorkdirNotAllowed, canonWork)
+}
+
+func (p *Planner) partitionReadOnlyBinds(binds []string, canonWork string, protected []string, readonly bool) (preBinds, nestedBinds []string, err error) {
+	seen := make(map[string]struct{}, len(binds))
+	for _, bind := range binds {
+		if !filepath.IsAbs(bind) {
+			return nil, nil, fmt.Errorf("%w: read_only_bind %q must be absolute", ErrInvalidWorkdir, bind)
+		}
+		if _, serr := p.stat(bind); serr != nil {
+			return nil, nil, fmt.Errorf("%w: read_only_bind %q: %v", ErrSandboxUnavailable, bind, serr)
+		}
+		resolved, eerr := p.evalSymlinks(bind)
+		if eerr != nil {
+			return nil, nil, fmt.Errorf("%w: resolve read_only_bind %q: %v", ErrSandboxUnavailable, bind, eerr)
+		}
+		resolved = filepath.Clean(resolved)
+		if resolved == "/" {
+			return nil, nil, fmt.Errorf("%w: read_only_bind %q must not be \"/\"", ErrInvalidWorkdir, resolved)
+		}
+		for _, prot := range protected {
+			if prot != "" && pathsOverlap(resolved, prot) {
+				return nil, nil, fmt.Errorf("%w: read_only_bind %q overlaps protected path %q", ErrInvalidWorkdir, resolved, prot)
+			}
+		}
+		if !readonly && isWithin(canonWork, resolved) {
+			return nil, nil, fmt.Errorf("%w: read_only_bind %q must not equal or contain writable workdir %q", ErrInvalidWorkdir, resolved, canonWork)
+		}
+		if _, dup := seen[resolved]; dup {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		if isWithin(resolved, canonWork) && resolved != canonWork {
+			nestedBinds = append(nestedBinds, resolved)
+		} else {
+			preBinds = append(preBinds, resolved)
+		}
+	}
+	return preBinds, nestedBinds, nil
 }
 
 func (p *Planner) resolveBwrap(configured string) (string, error) {

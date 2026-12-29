@@ -644,7 +644,7 @@ func (m *Manager) execute(
 		)
 		if res.ExitState != procgroup.ExitProven {
 			teardownHeld = true
-			lockHandle.Hold()
+			lockErr = lockHandle.Hold(spec.RunID)
 			postExitStatus = hooks.StatusHeldUnprov
 			if stageCleanup != nil {
 				stageErr = stageCleanup()
@@ -706,6 +706,13 @@ func (m *Manager) execute(
 		mr.mu.Lock()
 		if postExitErr != nil {
 			mr.persistErr = postExitErr
+		}
+		if lockErr != nil && res.ExitState != procgroup.ExitProven {
+			if mr.persistErr != nil {
+				mr.persistErr = fmt.Errorf("%w; hold writer lock: %v", mr.persistErr, lockErr)
+			} else {
+				mr.persistErr = fmt.Errorf("hold writer lock: %w", lockErr)
+			}
 		}
 		if metaErr != nil {
 			metaMsg := sanitizeUTF8("persist metadata: " + metaErr.Error())

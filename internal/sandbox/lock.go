@@ -3,25 +3,39 @@ package sandbox
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
-// ErrWriterLockHeld indicates another writable run holds the workspace lock.
+const maxHeldMarkerBytes = 64 << 10
+
+// ErrWriterLockHeld indicates another writable run or durable unproven-exit hold
+// blocks writes to the canonical workspace directory.
 var ErrWriterLockHeld = errors.New("workspace writer lock is already held")
+
+type heldMarker struct {
+	RunID   string `json:"run_id"`
+	Workdir string `json:"workdir"`
+	HeldAt  string `json:"held_at"`
+	Reason  string `json:"reason"`
+}
 
 type lockEntry struct {
 	canonDir string
+	heldPath string
 	file     *os.File
 	held     bool
 	released bool
 }
 
 // WriterLocker enforces single-writer exclusion per canonical workspace path
-// both in-memory and across processes via non-blocking OS flock lockfiles.
+// in-memory, across processes via non-blocking OS flock lockfiles, and across
+// supervisor restarts via durable .held.json markers written on unproven exits.
 type WriterLocker struct {
 	mu      sync.Mutex
 	entries map[string]*lockEntry
@@ -36,6 +50,13 @@ func NewWriterLocker() *WriterLocker {
 type LockHandle struct {
 	locker *WriterLocker
 	entry  *lockEntry
+}
+
+func lockPaths(stateDir, canonDir string) (lockPath, heldPath string) {
+	locksDir := filepath.Join(stateDir, "locks")
+	sum := sha256.Sum256([]byte(canonDir))
+	key := hex.EncodeToString(sum[:])
+	return filepath.Join(locksDir, key+".lock"), filepath.Join(locksDir, key+".held.json")
 }
 
 // Acquire acquires an exclusive non-blocking writer lock when readonly is false.
@@ -65,8 +86,7 @@ func (l *WriterLocker) Acquire(stateDir, workdir string, readonly bool) (*LockHa
 		return nil, fmt.Errorf("chmod locks directory: %w", err)
 	}
 
-	sum := sha256.Sum256([]byte(canonDir))
-	lockPath := filepath.Join(locksDir, hex.EncodeToString(sum[:])+".lock")
+	lockPath, heldPath := lockPaths(stateDir, canonDir)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		l.mu.Unlock()
@@ -86,7 +106,13 @@ func (l *WriterLocker) Acquire(stateDir, workdir string, readonly bool) (*LockHa
 		return nil, fmt.Errorf("lock workspace: %w", err)
 	}
 
-	entry := &lockEntry{canonDir: canonDir, file: f}
+	if err := checkHeldMarker(heldPath); err != nil {
+		_ = unlockAndClose(f)
+		l.mu.Unlock()
+		return nil, err
+	}
+
+	entry := &lockEntry{canonDir: canonDir, heldPath: heldPath, file: f}
 	l.entries[canonDir] = entry
 	l.mu.Unlock()
 	return &LockHandle{locker: l, entry: entry}, nil
@@ -108,19 +134,55 @@ func (h *LockHandle) Release() error {
 	return unlockAndClose(h.entry.file)
 }
 
-// Hold keeps the lock reserved in-memory and locked on disk until WriterLocker.Close.
-func (h *LockHandle) Hold() {
+// Hold marks the lock held in-memory and writes a durable 0600 .held.json marker
+// so future supervisor instances refuse writes until ClearHeld is invoked.
+func (h *LockHandle) Hold(runID string) error {
 	if h == nil || h.locker == nil || h.entry == nil {
-		return
+		return nil
 	}
 	h.locker.mu.Lock()
-	if !h.entry.released {
-		h.entry.held = true
+	if h.entry.released {
+		h.locker.mu.Unlock()
+		return nil
 	}
+	h.entry.held = true
+	canonDir := h.entry.canonDir
+	heldPath := h.entry.heldPath
 	h.locker.mu.Unlock()
+
+	marker := heldMarker{
+		RunID:   runID,
+		Workdir: canonDir,
+		HeldAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		Reason:  "unproven_exit",
+	}
+	if err := writeHeldMarkerAtomic(heldPath, marker); err != nil {
+		return fmt.Errorf("write held lock marker %s: %w", heldPath, err)
+	}
+	return nil
 }
 
-// Close releases all remaining active and held locks.
+// ClearHeld removes an operator-acknowledged durable unproven-exit hold marker.
+func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
+	abs, err := filepath.Abs(workdir)
+	if err != nil {
+		return fmt.Errorf("resolve workdir: %w", err)
+	}
+	canonDir := filepath.Clean(abs)
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		canonDir = filepath.Clean(resolved)
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return fmt.Errorf("resolve lock workdir: %w", rerr)
+	}
+	_, heldPath := lockPaths(stateDir, canonDir)
+	if err := os.Remove(heldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove held lock marker %s: %w", heldPath, err)
+	}
+	return nil
+}
+
+// Close releases live OS flock fds and in-memory reservations while preserving
+// any durable .held.json markers on disk.
 func (l *WriterLocker) Close() error {
 	if l == nil {
 		return nil
@@ -141,6 +203,60 @@ func (l *WriterLocker) Close() error {
 		}
 	}
 	return firstErr
+}
+
+func checkHeldMarker(heldPath string) error {
+	_, err := os.Stat(heldPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat held lock marker %s: %w", heldPath, err)
+	}
+	runID := "unknown"
+	if raw, rerr := readFileBoundedDefault(heldPath, maxHeldMarkerBytes); rerr == nil {
+		var m heldMarker
+		if jerr := jsonv2.Unmarshal(raw, &m); jerr == nil && m.RunID != "" {
+			runID = m.RunID
+		}
+	}
+	return fmt.Errorf("%w: unproven exit hold by run %q (marker %s)", ErrWriterLockHeld, runID, heldPath)
+}
+
+func writeHeldMarkerAtomic(path string, marker heldMarker) error {
+	payload, err := jsonv2.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "held-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	keepTmp = true
+	return nil
 }
 
 func unlockAndClose(f *os.File) error {

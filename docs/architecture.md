@@ -97,8 +97,12 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
   --clearenv`, enables `--share-net` only when effective `allow_network` is
   true, pins `PATH`/`HOME`/`TMPDIR`/`PI_CODING_AGENT_DIR`/`NODE_OPTIONS`,
   forwards only explicitly allowlisted env vars, handles merged-`/usr`
-  symlinks, mounts `stage/` read-only and `child/` read-write, overlays
-  `.git` (and linked-worktree `gitdir`/`commondir`) read-only for writable
+  symlinks, mounts `stage/` read-only and `child/` read-write, rejects unsafe
+  root/system/home workdirs and `StateDir`/`stage`/`child` overlap for all
+  roles, supports optional `allowed_workdir_roots`, validates `.git` pointer
+  targets for real Git metadata markers and safety bounds, overlays `.git`
+  (plus linked-worktree `gitdir`/`commondir` targets, inside or outside
+  `workdir`) and nested `read_only_binds` read-only after `--bind` for writable
   roles, and rewrites Pi's `--session` path to `/run/subagent/run/session.jsonl`.
   Live `bwrap` tests in `bwrap_integration_test.go` are strictly opt-in via
   `SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` in an isolated Linux VM.
@@ -108,8 +112,9 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
 - **Single-writer locking (`lock.go`, `lock_unix.go`, `lock_other.go`)**:
   Tracks active canonical workspace paths in-memory and locks a `0600` SHA-256
   lockfile with non-blocking `flock` on Unix (fail-closed on non-Unix).
-  Readonly roles take no lock. Unproven exits call `Hold()` to keep the writer
-  lock held until `Manager.Close()`.
+  Readonly roles take no lock. Unproven exits call `Hold(runID)` to persist a
+  durable `0600` `<key>.held.json` marker so future supervisor instances keep
+  refusing writes after `Manager.Close()` until an operator calls `ClearHeld`.
 
 ## Generic lifecycle hooks (`internal/hooks`)
 

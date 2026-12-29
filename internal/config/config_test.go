@@ -322,6 +322,21 @@ func TestParseRejections(t *testing.T) {
 			want: `must not be "/"`,
 		},
 		{
+			name: "sandbox allowed_workdir_roots relative rejected",
+			raw:  `{"sandbox":{"allowed_workdir_roots":["work"]},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "sandbox allowed_workdir_roots system prefix rejected",
+			raw:  `{"sandbox":{"allowed_workdir_roots":["/etc/app"]},"roles":{"a":{"backend":"pi"}}}`,
+			want: "system root",
+		},
+		{
+			name: "sandbox allowed_workdir_roots tmp rejected",
+			raw:  `{"sandbox":{"allowed_workdir_roots":["/tmp"]},"roles":{"a":{"backend":"pi"}}}`,
+			want: "system root",
+		},
+		{
 			name: "sandbox invalid env_allowlist name",
 			raw:  `{"sandbox":{"env_allowlist":["1BAD"]},"roles":{"a":{"backend":"pi"}}}`,
 			want: "invalid environment variable name",

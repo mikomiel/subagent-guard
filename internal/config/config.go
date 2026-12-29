@@ -52,7 +52,36 @@ var (
 		"medium": true,
 		"high":   true,
 	}
+
+	forbiddenSystemPrefixes = []string{
+		"/proc", "/dev", "/sys", "/run", "/etc", "/boot",
+		"/usr", "/bin", "/sbin", "/lib", "/lib64",
+	}
+	forbiddenExactPaths = map[string]bool{
+		"/":      true,
+		"/tmp":   true,
+		"/var":   true,
+		"/home":  true,
+		"/Users": true,
+		"/root":  true,
+	}
 )
+
+// IsUnsafeWorkdirPath reports whether p is "/", under a forbidden system tree,
+// or an exact shared/top-level directory that must never be mounted as a workdir.
+func IsUnsafeWorkdirPath(p string) bool {
+	clean := filepath.Clean(p)
+	if forbiddenExactPaths[clean] {
+		return true
+	}
+	for _, prefix := range forbiddenSystemPrefixes {
+		rel, err := filepath.Rel(prefix, clean)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return true
+		}
+	}
+	return false
+}
 
 // Config defines supervisor limits, confinement, hooks, and worker roles.
 type Config struct {
@@ -69,12 +98,13 @@ type Config struct {
 
 // SandboxConfig defines fail-closed Bubblewrap confinement settings.
 type SandboxConfig struct {
-	Enabled       bool
-	BwrapPath     string
-	Fallback      string
-	AllowNetwork  bool
-	ReadOnlyBinds []string
-	EnvAllowlist  []string
+	Enabled             bool
+	BwrapPath           string
+	Fallback            string
+	AllowNetwork        bool
+	ReadOnlyBinds       []string
+	AllowedWorkdirRoots []string
+	EnvAllowlist        []string
 }
 
 // HooksConfig defines generic operator-configured lifecycle hooks.
@@ -131,12 +161,13 @@ type rawConfig struct {
 }
 
 type rawSandbox struct {
-	Enabled       jsontext.Value `json:"enabled"`
-	BwrapPath     jsontext.Value `json:"bwrap_path"`
-	Fallback      jsontext.Value `json:"fallback"`
-	AllowNetwork  jsontext.Value `json:"allow_network"`
-	ReadOnlyBinds jsontext.Value `json:"read_only_binds"`
-	EnvAllowlist  jsontext.Value `json:"env_allowlist"`
+	Enabled             jsontext.Value `json:"enabled"`
+	BwrapPath           jsontext.Value `json:"bwrap_path"`
+	Fallback            jsontext.Value `json:"fallback"`
+	AllowNetwork        jsontext.Value `json:"allow_network"`
+	ReadOnlyBinds       jsontext.Value `json:"read_only_binds"`
+	AllowedWorkdirRoots jsontext.Value `json:"allowed_workdir_roots"`
+	EnvAllowlist        jsontext.Value `json:"env_allowlist"`
 }
 
 type rawHooks struct {
@@ -324,18 +355,35 @@ func decodeSandbox(raw jsontext.Value) (SandboxConfig, error) {
 		roBinds[i] = cleaned
 	}
 
+	allowedRoots, err := decodeStringSliceOptional("sandbox.allowed_workdir_roots", rs.AllowedWorkdirRoots)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+	for i, root := range allowedRoots {
+		field := fmt.Sprintf("sandbox.allowed_workdir_roots[%d]", i)
+		cleaned, verr := validateAbsPath(field, root, true)
+		if verr != nil {
+			return SandboxConfig{}, verr
+		}
+		if IsUnsafeWorkdirPath(cleaned) {
+			return SandboxConfig{}, fmt.Errorf("%s must not target system root %q", field, cleaned)
+		}
+		allowedRoots[i] = cleaned
+	}
+
 	envAllow, err := decodeEnvAllowlist("sandbox.env_allowlist", rs.EnvAllowlist)
 	if err != nil {
 		return SandboxConfig{}, err
 	}
 
 	return SandboxConfig{
-		Enabled:       enabled,
-		BwrapPath:     bwrapPath,
-		Fallback:      fallback,
-		AllowNetwork:  allowNet,
-		ReadOnlyBinds: roBinds,
-		EnvAllowlist:  envAllow,
+		Enabled:             enabled,
+		BwrapPath:           bwrapPath,
+		Fallback:            fallback,
+		AllowNetwork:        allowNet,
+		ReadOnlyBinds:       roBinds,
+		AllowedWorkdirRoots: allowedRoots,
+		EnvAllowlist:        envAllow,
 	}, nil
 }
 
