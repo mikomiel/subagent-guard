@@ -25,6 +25,7 @@ test("package.json declares expected Pi package baseline", () => {
   });
   assert.deepEqual(manifest.files, [
     "extensions/",
+    "lib/",
     "skills/",
     "README.md",
     "LICENSE",
@@ -64,6 +65,11 @@ test("scripts/pack_pi.py produces verified tarball without tests", () => {
       "package/LICENSE",
       "package/README.md",
       "package/extensions/index.js",
+      "package/lib/config.js",
+      "package/lib/runner.js",
+      "package/lib/delivery.js",
+      "package/lib/guard.js",
+      "package/lib/ui.js",
       "package/skills/subagent-workflow/SKILL.md",
     ]) {
       assert.equal(entries.includes(required), true, `missing ${required}`);

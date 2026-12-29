@@ -48,6 +48,8 @@ def verify_tarball(archive: Path, expected_version: str) -> None:
         missing = sorted(REQUIRED_MEMBERS - names)
         if missing:
             raise ValueError(f"archive missing required files: {', '.join(missing)}")
+        if not any(m.isfile() and m.name.startswith("package/lib/") for m in members):
+            raise ValueError("archive missing required package/lib/ modules")
 
         pkg_file = tar.extractfile("package/package.json")
         if pkg_file is None:
@@ -84,6 +86,9 @@ def pack_pi(repo_root: Path, version: str, output_dir: Path) -> Path:
             shutil.copy2(pi_dir / filename, stage / filename)
         for dirname in ("extensions", "skills"):
             copy_tree_no_junk(pi_dir / dirname, stage / dirname)
+        lib_dir = pi_dir / "lib"
+        if lib_dir.is_dir():
+            copy_tree_no_junk(lib_dir, stage / "lib")
         shutil.copy2(license_file, stage / "LICENSE")
 
         manifest_path = stage / "package.json"

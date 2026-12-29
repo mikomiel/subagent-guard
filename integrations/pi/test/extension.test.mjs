@@ -1,0 +1,1104 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import subagentGuard from "../extensions/index.js";
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate, timeoutMs = 4000, stepMs = 15) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await sleep(stepMs);
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+function createMockBinary(dir) {
+  const scriptPath = path.join(dir, "mock-subagent-guard.mjs");
+  const source = `#!/usr/bin/env node
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const behaviorPath = process.env.MOCK_SG_BEHAVIOR;
+const behavior = behaviorPath && fs.existsSync(behaviorPath)
+  ? JSON.parse(fs.readFileSync(behaviorPath, "utf8"))
+  : {};
+
+if (args.includes("--version")) {
+  if (behavior.badVersion) {
+    process.stderr.write("version check failed\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ name: "subagent-guard", version: behavior.version || "0.2.0-test" }) + "\\n");
+  process.exit(0);
+}
+
+const subcmd = args[0];
+function flagValue(name) {
+  const idx = args.indexOf(name);
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : "";
+}
+
+const cfgPath = flagValue("--config");
+const cfg = cfgPath ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : {};
+const stateDir = cfg.state_dir || path.join(os.tmpdir(), "subagent-guard-mock");
+
+if (subcmd !== "run" && subcmd !== "continue") {
+  process.stderr.write("unknown command: " + subcmd + "\\n");
+  process.exit(2);
+}
+
+const roleFlag = flagValue("--role");
+const parentRunId = flagValue("--run-id");
+const prompt = flagValue("--prompt");
+const workdirFlag = flagValue("--workdir");
+
+if (behavior.recordInvocations) {
+  fs.appendFileSync(behavior.recordInvocations, JSON.stringify({ subcmd, args }) + "\\n");
+}
+
+if (prompt.includes("[IMMEDIATE_FAIL]")) {
+  process.stderr.write("pre_start hook denied: synthetic policy block\\n");
+  process.exit(1);
+}
+
+let role = roleFlag;
+let workdir = workdirFlag;
+if (subcmd === "continue" && parentRunId) {
+  const parentMetaPath = path.join(stateDir, "runs", parentRunId, "meta.json");
+  if (fs.existsSync(parentMetaPath)) {
+    const parentMeta = JSON.parse(fs.readFileSync(parentMetaPath, "utf8"));
+    if (!role) role = parentMeta.role;
+    if (!workdir) workdir = parentMeta.workdir;
+  }
+}
+
+const roleCfg = (cfg.roles && cfg.roles[role]) || { readonly: true };
+const runId = crypto.randomBytes(8).toString("hex");
+const runDir = path.join(stateDir, "runs", runId);
+fs.mkdirSync(runDir, { recursive: true });
+const outputPath = path.join(runDir, "output.ndjson");
+const metaPath = path.join(runDir, "meta.json");
+
+const startedAt = new Date().toISOString();
+const baseSnap = {
+  run_id: runId,
+  ...(parentRunId ? { parent_run_id: parentRunId } : {}),
+  role,
+  backend: "pi",
+  workdir,
+  state: "running",
+  exit_code: -1,
+  exit_state: "unproven",
+  stopped: false,
+  output_path: outputPath,
+  started_at: startedAt,
+  turns: 0,
+  last_tool: "",
+  usage: { input: 10, output: 20, cache_read: 0, cache_write: 0, total_tokens: 30 },
+  changed_paths: [],
+  diff_stat: "",
+  sandbox: { enabled: true, confinement: "bwrap", readonly: Boolean(roleCfg.readonly), allow_network: false },
+  hooks: { pre_start: "ok", post_exit: "none", teardown_held: false },
+  final_reply: "",
+  reply_truncated: false,
+};
+const delayMatch = /\\[DELAY:(\\d+)\\]/.exec(prompt);
+const delayMs = delayMatch ? Number(delayMatch[1]) : 40;
+const ignoreSigterm = prompt.includes("[IGNORE_SIGTERM]");
+const unproven = prompt.includes("[UNPROVEN]");
+const holdTeardown = prompt.includes("[HOLD_TEARDOWN]");
+const signalMarkerMatch = /\\[SIGNAL_FILE:([^\\]]+)\\]/.exec(prompt);
+const signalFile = signalMarkerMatch ? signalMarkerMatch[1] : "";
+
+let finished = false;
+function finalize(overrides = {}, exitCode = 0) {
+  if (finished) return;
+  finished = true;
+  const finalSnap = {
+    ...baseSnap,
+    state: "completed",
+    exit_code: exitCode,
+    exit_state: "proven",
+    finished_at: new Date().toISOString(),
+    turns: prompt.includes("[EMIT_NDJSON]") ? 2 : 1,
+    last_tool: prompt.includes("[EMIT_NDJSON]") ? "grep_files" : "read",
+    changed_paths: roleCfg.readonly ? [] : ["src/example.txt"],
+    diff_stat: roleCfg.readonly ? "" : "1 file changed, 3 insertions(+)",
+    hooks: { pre_start: "ok", post_exit: "ok", teardown_held: false },
+    final_reply: "Worker finished: " + prompt,
+    ...overrides,
+  };
+  fs.writeFileSync(metaPath, JSON.stringify(finalSnap) + "\\n");
+  if (prompt.includes("[STDERR_NOTE]")) {
+    process.stderr.write("diagnostic note on stderr\\n");
+  }
+  process.stdout.write(JSON.stringify(finalSnap) + "\\n");
+  process.exit(exitCode);
+}
+
+process.on("SIGTERM", () => {
+  if (signalFile) {
+    fs.writeFileSync(signalFile, "SIGTERM\\n");
+  }
+  if (ignoreSigterm) {
+    return;
+  }
+  finalize({ state: "stopped", exit_code: 143, exit_state: "proven", stopped: true, final_reply: "stopped cleanly" }, 1);
+});
+
+fs.writeFileSync(metaPath, JSON.stringify(baseSnap) + "\\n");
+
+if (prompt.includes("[EMIT_NDJSON]")) {
+  fs.appendFileSync(
+    outputPath,
+    JSON.stringify({ type: "tool_execution_start", toolName: "\\u001b[31mgrep_files\\u001b[0m" }) + "\\n",
+  );
+  fs.appendFileSync(
+    outputPath,
+    JSON.stringify({ type: "message_end", message: { role: "assistant", content: "working" } }) + "\\n",
+  );
+}
+
+setTimeout(() => {
+  if (unproven) {
+    finalize(
+      {
+        state: "unproven",
+        exit_code: 1,
+        exit_state: "unproven",
+        hooks: { pre_start: "ok", post_exit: "held_unproven_exit", teardown_held: true },
+        error: "worker group exit could not be proven",
+      },
+      1,
+    );
+    return;
+  }
+  if (holdTeardown) {
+    finalize(
+      {
+        state: "failed",
+        exit_code: 0,
+        exit_state: "proven",
+        hooks: { pre_start: "ok", post_exit: "failed", teardown_held: true },
+        error: "post_exit hook failed",
+      },
+      1,
+    );
+    return;
+  }
+  finalize({}, 0);
+}, delayMs);
+`;
+  fs.writeFileSync(scriptPath, source, { mode: 0o755 });
+  return scriptPath;
+}
+
+function createHarness({
+  withActiveTools = true,
+  withBranchApi = true,
+  sessionId = "sess-1",
+  leafId = "leaf-1",
+  cwd,
+} = {}) {
+  const tools = new Map();
+  const handlers = new Map();
+  const commands = new Map();
+  const sentMessages = [];
+  const widgetCalls = [];
+  const notifications = [];
+  const branches = new Map([[leafId, [{ id: leafId, type: "message" }]]]);
+  let currentSessionId = sessionId;
+  let currentLeafId = leafId;
+  let activeTools = [];
+
+  const pi = {
+    registerTool(tool) {
+      tools.set(tool.name, tool);
+      if (withActiveTools && !activeTools.includes(tool.name)) {
+        activeTools.push(tool.name);
+      }
+    },
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+    },
+    registerCommand(name, cmd) {
+      commands.set(name, cmd);
+    },
+    appendEntry(customType, data) {
+      const list = branches.get(currentLeafId) ?? [];
+      list.push({ id: `entry-${list.length + 1}`, type: "custom", customType, data });
+      branches.set(currentLeafId, list);
+    },
+    sendMessage(msg, opts) {
+      sentMessages.push({ msg, opts });
+    },
+  };
+
+  if (withActiveTools) {
+    pi.getActiveTools = () => [...activeTools];
+    pi.setActiveTools = (next) => {
+      activeTools = [...next];
+    };
+  }
+
+  function makeCtx(overrides = {}) {
+    const sessionManager = {
+      getSessionId: () => currentSessionId,
+      getLeafId: () => currentLeafId,
+      ...(withBranchApi ? { getBranch: () => [...(branches.get(currentLeafId) ?? [])] } : {}),
+    };
+    return {
+      cwd,
+      hasUI: true,
+      sessionManager,
+      ui: {
+        setWidget(key, lines, opts) {
+          widgetCalls.push({ key, lines, opts });
+        },
+        notify(text, level) {
+          notifications.push({ text, level });
+        },
+      },
+      ...overrides,
+    };
+  }
+
+  async function emit(eventName, event = {}, ctx = makeCtx()) {
+    let lastResult;
+    for (const fn of handlers.get(eventName) ?? []) {
+      const res = await fn(event, ctx);
+      if (res !== undefined) lastResult = res;
+    }
+    return lastResult;
+  }
+
+  async function callTool(name, params, ctx = makeCtx()) {
+    const tool = tools.get(name);
+    if (!tool) throw new Error(`Tool ${name} not registered`);
+    return tool.execute(`call-${name}`, params, undefined, undefined, ctx);
+  }
+
+  async function runCommand(name, args = "", ctx = makeCtx()) {
+    const cmd = commands.get(name);
+    if (!cmd) throw new Error(`Command ${name} not registered`);
+    return cmd.handler(args, ctx);
+  }
+
+  return {
+    pi,
+    tools,
+    sentMessages,
+    widgetCalls,
+    notifications,
+    makeCtx,
+    emit,
+    callTool,
+    runCommand,
+    getActiveTools: () => [...activeTools],
+    setSession(nextSessionId, nextLeafId = "leaf-1", entries = [{ id: nextLeafId, type: "message" }]) {
+      currentSessionId = nextSessionId;
+      currentLeafId = nextLeafId;
+      if (!branches.has(nextLeafId)) {
+        branches.set(nextLeafId, entries);
+      }
+    },
+    setLeaf(nextLeafId, entries) {
+      currentLeafId = nextLeafId;
+      if (entries) {
+        branches.set(nextLeafId, entries);
+      } else if (!branches.has(nextLeafId)) {
+        branches.set(nextLeafId, [{ id: nextLeafId, type: "message" }]);
+      }
+    },
+  };
+}
+
+function setupFixture(t, extraConfig = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-ext-"));
+  const stateDir = path.join(tmpDir, "state");
+  const workdirA = path.join(tmpDir, "workspace-a");
+  const workdirB = path.join(tmpDir, "workspace-b");
+  const outsideDir = path.join(tmpDir, "outside");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workdirA, { recursive: true });
+  fs.mkdirSync(workdirB, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const binaryPath = createMockBinary(tmpDir);
+  const configPath = path.join(tmpDir, "config.json");
+  const config = {
+    max_concurrent: 3,
+    state_dir: stateDir,
+    hooks: { pre_start: "/workspace/example/hooks/pre-start.sh", timeout_s: 30 },
+    roles: {
+      scout: {
+        backend: "pi",
+        readonly: true,
+        tools: ["read", "grep", "find"],
+        timeout_s: 120,
+      },
+      implementer: {
+        backend: "command",
+        command: ["/usr/bin/env", "true"],
+        readonly: false,
+        tools: ["read", "edit", "write", "bash"],
+        timeout_s: 300,
+      },
+    },
+    ...extraConfig,
+  };
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  return { tmpDir, stateDir, workdirA, workdirB, outsideDir, binaryPath, configPath };
+}
+
+test("lazy activation with setActiveTools gates delegation tools per branch", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ withActiveTools: true, cwd: fx.workdirA });
+  subagentGuard(h.pi, { binaryPath: fx.binaryPath, configPath: fx.configPath });
+
+  assert.equal(h.tools.has("subagent_enable"), true);
+  assert.equal(h.tools.get("subagent_enable").exposure, "model-only");
+  assert.equal(h.tools.has("agent_spawn"), true);
+
+  await h.emit("session_start");
+  assert.deepEqual(h.getActiveTools(), ["subagent_enable"]);
+
+  await assert.rejects(
+    () => h.callTool("agent_spawn", { role: "scout", workdir: fx.workdirA, prompt: "check" }),
+    /SUBAGENT_NOT_ENABLED/,
+  );
+
+  const enabledRes = await h.callTool("subagent_enable", {});
+  assert.equal(enabledRes.details.enabled, true);
+  assert.equal(enabledRes.details.max_concurrent, 3);
+  assert.deepEqual(
+    enabledRes.details.roles.map((r) => r.name),
+    ["implementer", "scout"],
+  );
+  // Operator-only fields must never be exposed in role summaries.
+  assert.equal(enabledRes.details.roles[0].command, undefined);
+  assert.equal(enabledRes.details.hooks, undefined);
+
+  assert.deepEqual(h.getActiveTools().sort(), [
+    "agent_continue",
+    "agent_spawn",
+    "agent_status",
+    "agent_stop",
+    "subagent_enable",
+  ]);
+
+  // Navigating to a sibling branch without subagent-guard-enabled disables tools again.
+  h.setLeaf("leaf-other", [{ id: "leaf-other", type: "message" }]);
+  await h.emit("session_tree");
+  assert.deepEqual(h.getActiveTools(), ["subagent_enable"]);
+  await assert.rejects(() => h.callTool("agent_status", {}), /SUBAGENT_NOT_ENABLED/);
+
+  // Returning to the enabled branch restores delegation tools.
+  h.setLeaf("leaf-1");
+  await h.emit("session_tree");
+  assert.equal(h.getActiveTools().includes("agent_spawn"), true);
+
+  await h.emit("session_shutdown");
+});
+
+test("lazy activation without setActiveTools dynamically registers delegation tools", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ withActiveTools: false, cwd: fx.workdirA });
+  subagentGuard(h.pi, { binaryPath: fx.binaryPath, configPath: fx.configPath });
+
+  assert.deepEqual(Array.from(h.tools.keys()), ["subagent_enable"]);
+  await h.callTool("subagent_enable", {});
+  assert.deepEqual(Array.from(h.tools.keys()).sort(), [
+    "agent_continue",
+    "agent_spawn",
+    "agent_status",
+    "agent_stop",
+    "subagent_enable",
+  ]);
+
+  await h.emit("session_shutdown");
+});
+
+test("refuses untrusted privileged overrides and enforces operator config discovery order", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, { binaryPath: fx.binaryPath, configPath: fx.configPath });
+  await h.emit("session_start");
+
+  for (const key of ["config_path", "binary_path", "command", "bwrap_path", "hooks", "state_dir"]) {
+    await assert.rejects(
+      () => h.callTool("subagent_enable", { [key]: "/tmp/evil" }),
+      /SUBAGENT_INVALID_ARGUMENTS.*operator-owned/,
+    );
+  }
+
+  await h.callTool("subagent_enable", {});
+
+  for (const key of ["config_path", "binary_path", "command", "bwrap_path", "hooks", "pre_start"]) {
+    await assert.rejects(
+      () =>
+        h.callTool("agent_spawn", {
+          role: "scout",
+          workdir: fx.workdirA,
+          prompt: "audit",
+          [key]: "/tmp/evil",
+        }),
+      /SUBAGENT_INVALID_ARGUMENTS.*operator-owned/,
+    );
+  }
+
+  // Test fallback discovery: project .pi/subagent-guard.json -> homedir .config/subagent-guard/config.json.
+  const fakeHome = path.join(fx.tmpDir, "fake-home");
+  const homeCfgDir = path.join(fakeHome, ".config", "subagent-guard");
+  fs.mkdirSync(homeCfgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(homeCfgDir, "config.json"),
+    JSON.stringify({
+      max_concurrent: 2,
+      state_dir: fx.stateDir,
+      roles: { home_scout: { backend: "pi", readonly: true, tools: ["read"], timeout_s: 60 } },
+    }),
+  );
+
+  const hHome = createHarness({ cwd: fx.workdirB });
+  subagentGuard(hHome.pi, {
+    binaryPath: fx.binaryPath,
+    env: {},
+    homedir: fakeHome,
+  });
+  const resHome = await hHome.callTool("subagent_enable", {});
+  assert.deepEqual(
+    resHome.details.roles.map((r) => r.name),
+    ["home_scout"],
+  );
+
+  const projCfgDir = path.join(fx.workdirB, ".pi");
+  fs.mkdirSync(projCfgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projCfgDir, "subagent-guard.json"),
+    JSON.stringify({
+      max_concurrent: 4,
+      state_dir: fx.stateDir,
+      roles: { proj_scout: { backend: "pi", readonly: true, tools: ["grep"], timeout_s: 90 } },
+    }),
+  );
+
+  const hProj = createHarness({ cwd: fx.workdirB });
+  subagentGuard(hProj.pi, {
+    binaryPath: fx.binaryPath,
+    env: {},
+    homedir: fakeHome,
+  });
+  const resProj = await hProj.callTool("subagent_enable", {});
+  assert.deepEqual(
+    resProj.details.roles.map((r) => r.name),
+    ["proj_scout"],
+  );
+
+  // Missing config fails closed.
+  const hMissing = createHarness({ cwd: fx.outsideDir });
+  subagentGuard(hMissing.pi, {
+    binaryPath: fx.binaryPath,
+    env: {},
+    homedir: path.join(fx.tmpDir, "no-such-home"),
+  });
+  await assert.rejects(() => hMissing.callTool("subagent_enable", {}), /SUBAGENT_CONFIG_ERROR/);
+
+  // Bad binary version fails closed.
+  const badBehavior = path.join(fx.tmpDir, "bad-version.json");
+  fs.writeFileSync(badBehavior, JSON.stringify({ badVersion: true }));
+  const prevBehavior = process.env.MOCK_SG_BEHAVIOR;
+  process.env.MOCK_SG_BEHAVIOR = badBehavior;
+  try {
+    const hBadBin = createHarness({ cwd: fx.workdirA });
+    subagentGuard(hBadBin.pi, { binaryPath: fx.binaryPath, configPath: fx.configPath });
+    await assert.rejects(() => hBadBin.callTool("subagent_enable", {}), /SUBAGENT_BINARY_ERROR/);
+  } finally {
+    if (prevBehavior === undefined) delete process.env.MOCK_SG_BEHAVIOR;
+    else process.env.MOCK_SG_BEHAVIOR = prevBehavior;
+  }
+
+  await h.emit("session_shutdown");
+});
+
+test("surfaces immediate startup admission/hook failure without sending completion wakeups", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 300,
+    coalesceMs: 40,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  await assert.rejects(
+    () =>
+      h.callTool("agent_spawn", {
+        role: "scout",
+        workdir: fx.workdirA,
+        prompt: "[IMMEDIATE_FAIL] blocked by pre_start",
+      }),
+    /SUBAGENT_SPAWN_FAILED.*pre_start hook denied/,
+  );
+
+  await sleep(100);
+  assert.equal(h.sentMessages.length, 0);
+  const status = await h.callTool("agent_status", {});
+  assert.equal(status.details.runs.length, 0);
+
+  await h.emit("session_shutdown");
+});
+
+test("parallel fan-out coalesces completions, tails output.ndjson, and updates/clears belowEditor widget", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 250,
+    tickIntervalMs: 30,
+    coalesceMs: 120,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  const [spawn1, spawn2] = await Promise.all([
+    h.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirA,
+      prompt: "[DELAY:180][EMIT_NDJSON] inspect module A",
+    }),
+    h.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirA,
+      prompt: "[DELAY:210][EMIT_NDJSON] inspect module B",
+    }),
+  ]);
+
+  assert.equal(spawn1.details.state, "running");
+  assert.equal(spawn2.details.state, "running");
+  assert.notEqual(spawn1.details.run_id, spawn2.details.run_id);
+
+  // Wait for incremental NDJSON tailing to update last_tool & belowEditor widget.
+  await waitFor(() =>
+    h.widgetCalls.some(
+      (call) =>
+        call.opts?.placement === "belowEditor" &&
+        Array.isArray(call.lines) &&
+        call.lines.join("\n").includes("2 active") &&
+        call.lines.join("\n").includes("[grep_files]"),
+    ),
+  );
+
+  // Verify ANSI escapes were stripped from tailed tool name in the widget.
+  const activeWidgets = h.widgetCalls.filter((call) => Array.isArray(call.lines));
+  for (const call of activeWidgets) {
+    assert.equal(call.lines.join("\n").includes("\u001b["), false);
+    assert.match(call.lines.join("\n"), /\b\d+s\b/);
+  }
+
+  // Wait for ONE batched wakeup covering both runs.
+  await waitFor(() => h.sentMessages.length >= 1, 3000);
+  await sleep(160);
+
+  assert.equal(h.sentMessages.length, 1);
+  const { msg, opts } = h.sentMessages[0];
+  assert.equal(msg.customType, "subagent-guard");
+  assert.equal(msg.display, true);
+  assert.equal(opts.deliverAs, "steer");
+  assert.equal(opts.triggerTurn, true);
+  assert.equal(msg.details.runs.length, 2);
+  assert.match(msg.content, /\[Supervisor Evidence\]/);
+  assert.match(msg.content, /\[Untrusted Worker Summary\]/);
+  assert.equal(msg.details.runs[0].supervisor_evidence.exit_state, "proven");
+  assert.equal(msg.details.runs[0].supervisor_evidence.turns, undefined);
+  assert.equal(msg.details.runs[0].supervisor_evidence.last_tool, undefined);
+  assert.equal(msg.details.runs[0].supervisor_evidence.usage, undefined);
+  assert.equal(msg.details.runs[0].worker_output.untrusted, true);
+  assert.equal(msg.details.runs[0].worker_output.turns, 2);
+  assert.equal(msg.details.runs[0].worker_output.last_tool, "grep_files");
+  assert.equal(msg.details.runs[0].worker_output.usage.total_tokens, 30);
+
+  // Widget must clear to undefined once zero runs are active.
+  const lastWidget = h.widgetCalls.at(-1);
+  assert.equal(lastWidget.key, "subagent-guard");
+  assert.equal(lastWidget.lines, undefined);
+
+  await h.emit("session_shutdown");
+});
+
+test("holds wakeups during compaction and flushes on session_compact and session_compact_failed", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 40,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:80] compact-ok",
+  });
+  await h.emit("session_before_compact");
+  await sleep(200);
+  assert.equal(h.sentMessages.length, 0, "wakeup must remain held during compaction");
+
+  await h.emit("session_compact");
+  assert.equal(h.sentMessages.length, 1, "held wakeup must flush on session_compact");
+
+  await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:80] compact-failed",
+  });
+  await h.emit("session_before_compact");
+  await sleep(200);
+  assert.equal(h.sentMessages.length, 1, "second wakeup must remain held during compaction");
+
+  await h.emit("session_compact_failed");
+  assert.equal(h.sentMessages.length, 2, "held wakeup must flush on session_compact_failed");
+
+  await h.emit("session_shutdown");
+});
+
+test("retires abandoned /tree branch wakeups while flushing same-branch wakeups", async (t) => {
+  const fx = setupFixture(t);
+  const h = createHarness({ cwd: fx.workdirA, leafId: "leaf-a" });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 40,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  // Case 1: session_tree stays on same branch -> flushes held wakeup.
+  await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:70] stay-on-branch",
+  });
+  await h.emit("session_before_tree");
+  await sleep(160);
+  assert.equal(h.sentMessages.length, 0);
+  await h.emit("session_tree");
+  assert.equal(h.sentMessages.length, 1);
+
+  // Case 2: pending wakeup + late active run abandoned when /tree moves to leaf-b.
+  await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:60] pending-abandoned",
+  });
+  await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:220] late-abandoned",
+  });
+  await h.emit("session_before_tree");
+  await sleep(130);
+  h.setLeaf("leaf-b", [{ id: "leaf-b", type: "message" }]);
+  await h.emit("session_tree");
+  await sleep(220);
+
+  assert.equal(h.sentMessages.length, 1, "abandoned branch wakeups must never wake unrelated branch");
+
+  await h.emit("session_shutdown");
+});
+
+test("session_start session change terminates prior runs, drops wakeups, resets enabled, and clears widget", async (t) => {
+  const fx = setupFixture(t);
+  const signalFile = path.join(fx.tmpDir, "sigterm-session-switch.txt");
+  const h = createHarness({ cwd: fx.workdirA, sessionId: "sess-1" });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 40,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: `[DELAY:5000][SIGNAL_FILE:${signalFile}] long worker`,
+  });
+
+  h.setSession("sess-2", "leaf-2", [{ id: "leaf-2", type: "message" }]);
+  await h.emit("session_start");
+
+  await waitFor(() => fs.existsSync(signalFile));
+  assert.equal(fs.readFileSync(signalFile, "utf8").trim(), "SIGTERM");
+  assert.deepEqual(h.getActiveTools(), ["subagent_enable"]);
+  assert.equal(h.widgetCalls.at(-1).lines, undefined);
+
+  await sleep(120);
+  assert.equal(h.sentMessages.length, 0);
+
+  await h.emit("session_shutdown");
+});
+
+test("parent edit/write guard blocks active and held writers across symlinks and allows scouts", async (t) => {
+  const fx = setupFixture(t);
+  const linkToA = path.join(fx.tmpDir, "link-to-a");
+  fs.symlinkSync(fx.workdirA, linkToA);
+  const danglingLink = path.join(fx.outsideDir, "dangling-escape.txt");
+  fs.symlinkSync(path.join(fx.workdirA, "future-file.txt"), danglingLink);
+
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 30,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  // Read-only scout must NEVER block parent edits or writes.
+  const scout = await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:300] read only scout",
+  });
+  assert.equal(
+    await h.emit("tool_call", { toolName: "edit", input: { path: path.join(fx.workdirA, "a.txt") } }),
+    undefined,
+  );
+  await h.callTool("agent_stop", { run_id: scout.details.run_id });
+
+  // Active writable implementer blocks direct, nested non-existent, symlink, dangling symlink, and file_path targets.
+  const writer = await h.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:250] edit files",
+  });
+
+  const directBlock = await h.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirA, "src.js") },
+  });
+  assert.equal(directBlock?.block, true);
+  assert.match(directBlock?.reason, /SUBAGENT_WRITER_ACTIVE/);
+
+  const nestedBlock = await h.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(fx.workdirA, "new-dir", "deep", "file.js") },
+  });
+  assert.equal(nestedBlock?.block, true);
+
+  const symlinkBlock = await h.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(linkToA, "new-sub", "file.js") },
+  });
+  assert.equal(symlinkBlock?.block, true);
+
+  const danglingBlock = await h.emit("tool_call", {
+    toolName: "write",
+    input: { file_path: danglingLink },
+  });
+  assert.equal(danglingBlock?.block, true);
+
+  // Unrelated directory outside workdirA remains writable by parent.
+  assert.equal(
+    await h.emit("tool_call", {
+      toolName: "write",
+      input: { path: path.join(fx.outsideDir, "safe.txt") },
+    }),
+    undefined,
+  );
+
+  // After proven completion, parent edit/write is allowed again.
+  await waitFor(async () => {
+    const st = await h.callTool("agent_status", { run_id: writer.details.run_id });
+    return st.details.supervisor_evidence.state === "completed";
+  });
+  // Poll cleanly until completed.
+  await waitFor(() => h.sentMessages.length >= 1, 2000);
+  assert.equal(
+    await h.emit("tool_call", { toolName: "edit", input: { path: path.join(fx.workdirA, "src.js") } }),
+    undefined,
+  );
+
+  // Unproven exit keeps parent edit/write blocked.
+  await h.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:50][UNPROVEN] crash",
+  });
+  await waitFor(() => h.sentMessages.length >= 2, 2000);
+  const unprovenBlock = await h.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirA, "src.js") },
+  });
+  assert.equal(unprovenBlock?.block, true);
+  assert.match(unprovenBlock?.reason, /SUBAGENT_WRITER_ACTIVE/);
+
+  // Teardown-held (post_exit failed) on another dir also stays blocked.
+  await h.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirB,
+    prompt: "[DELAY:50][HOLD_TEARDOWN] post_exit fail",
+  });
+  await waitFor(() => h.sentMessages.length >= 3, 2000);
+  const heldBlock = await h.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(fx.workdirB, "index.js") },
+  });
+  assert.equal(heldBlock?.block, true);
+  assert.match(heldBlock?.reason, /SUBAGENT_WRITER_ACTIVE/);
+
+  await h.emit("session_shutdown");
+});
+
+test("enforces local single-writer exclusion and max_concurrent bounds", async (t) => {
+  const fx = setupFixture(t, { max_concurrent: 2 });
+  const subA = path.join(fx.workdirA, "sub");
+  fs.mkdirSync(subA, { recursive: true });
+  const linkA = path.join(fx.tmpDir, "writer-link");
+  fs.symlinkSync(fx.workdirA, linkA);
+
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 30,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  const w1 = await h.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:3000] active writer",
+  });
+
+  // Same dir, child dir, parent dir, and symlink all conflict.
+  for (const dir of [fx.workdirA, subA, fx.tmpDir, linkA]) {
+    await assert.rejects(
+      () =>
+        h.callTool("agent_spawn", {
+          role: "implementer",
+          workdir: dir,
+          prompt: "overlapping writer",
+        }),
+      /SUBAGENT_WRITER_CONFLICT/,
+    );
+  }
+
+  // Read-only scout in the same dir is allowed (slot 2 of 2).
+  const s1 = await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:3000] concurrent scout",
+  });
+
+  // 3rd concurrent run exceeds max_concurrent=2.
+  await assert.rejects(
+    () =>
+      h.callTool("agent_spawn", {
+        role: "scout",
+        workdir: fx.workdirB,
+        prompt: "slot 3 rejected",
+      }),
+    /SUBAGENT_MAX_CONCURRENT/,
+  );
+
+  await h.callTool("agent_stop", { run_id: w1.details.run_id });
+  await h.callTool("agent_stop", { run_id: s1.details.run_id });
+  await h.emit("session_shutdown");
+});
+
+test("supports agent_status, agent_stop SIGTERM/SIGKILL, agent_continue, and /agents command", async (t) => {
+  const fx = setupFixture(t);
+  const invocationsFile = path.join(fx.tmpDir, "invocations.ndjson");
+  const behaviorFile = path.join(fx.tmpDir, "behavior.json");
+  fs.writeFileSync(behaviorFile, JSON.stringify({ recordInvocations: invocationsFile }));
+  const prevBehavior = process.env.MOCK_SG_BEHAVIOR;
+  process.env.MOCK_SG_BEHAVIOR = behaviorFile;
+
+  t.after(() => {
+    if (prevBehavior === undefined) delete process.env.MOCK_SG_BEHAVIOR;
+    else process.env.MOCK_SG_BEHAVIOR = prevBehavior;
+  });
+
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 180,
+    stopGraceMs: 120,
+    coalesceMs: 30,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  // 1. Run completes with proven exit + stderr note.
+  const first = await h.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:60][STDERR_NOTE] step one",
+  });
+  await waitFor(() => h.sentMessages.length >= 1, 2000);
+
+  const st1 = await h.callTool("agent_status", { run_id: first.details.run_id });
+  assert.equal(st1.details.supervisor_evidence.exit_state, "proven");
+  assert.deepEqual(st1.details.supervisor_evidence.changed_paths, ["src/example.txt"]);
+  assert.equal(st1.details.supervisor_evidence.turns, undefined);
+  assert.equal(st1.details.supervisor_evidence.last_tool, undefined);
+  assert.equal(st1.details.supervisor_evidence.usage, undefined);
+  assert.equal(st1.details.worker_output.untrusted, true);
+  assert.equal(st1.details.worker_output.turns, 1);
+  assert.equal(st1.details.worker_output.last_tool, "read");
+  assert.equal(st1.details.worker_output.usage.total_tokens, 30);
+  assert.match(st1.details.worker_output.final_reply, /step one/);
+
+  // 2. Continue the proven run in background.
+  const cont = await h.callTool("agent_continue", {
+    run_id: first.details.run_id,
+    prompt: "[DELAY:60] step two",
+  });
+  assert.equal(cont.details.parent_run_id, first.details.run_id);
+  assert.equal(cont.details.state, "running");
+
+  // Cannot continue a still-running run.
+  await assert.rejects(
+    () => h.callTool("agent_continue", { run_id: cont.details.run_id, prompt: "too early" }),
+    /SUBAGENT_NOT_RESUMABLE/,
+  );
+
+  await waitFor(() => h.sentMessages.length >= 2, 2000);
+
+  // Verify mock received exact `continue --config ... --run-id <go_run_id> --prompt ...`.
+  const invocations = fs
+    .readFileSync(invocationsFile, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const contCall = invocations.find((inv) => inv.subcmd === "continue");
+  assert.ok(contCall, "expected subagent-guard continue invocation");
+  assert.equal(contCall.args.includes(first.details.run_id), true);
+
+  // 3. agent_stop with SIGTERM fallback to SIGKILL on stubborn child.
+  const stubborn = await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirB,
+    prompt: "[DELAY:10000][IGNORE_SIGTERM] stubborn scout",
+  });
+  const stopped = await h.callTool("agent_stop", { run_id: stubborn.details.run_id });
+  assert.equal(stopped.details.supervisor_evidence.stopped, true);
+  assert.equal(stopped.details.supervisor_evidence.exit_state, "unproven");
+
+  // Unproven run cannot be continued.
+  await assert.rejects(
+    () => h.callTool("agent_continue", { run_id: stubborn.details.run_id, prompt: "resume bad" }),
+    /SUBAGENT_NOT_RESUMABLE/,
+  );
+
+  // 4. /agents command (list, detail, and missing run).
+  const listText = await h.runCommand("agents", "");
+  assert.match(listText, /Subagent runs \(0 active, 3 finished\):/);
+  assert.match(listText, new RegExp(first.details.run_id));
+
+  const detailText = await h.runCommand("agents", first.details.run_id);
+  assert.match(detailText, /\[Supervisor Evidence\]/);
+  assert.match(detailText, /exit_state: proven/);
+  assert.match(detailText, /changed_paths: src\/example\.txt/);
+  assert.match(detailText, /diff_stat: 1 file changed/);
+  assert.match(detailText, /\[Untrusted Worker Output\]/);
+  assert.match(detailText, /diagnostic note on stderr/);
+
+  const missingText = await h.runCommand("agents", "nonexistent-id");
+  assert.match(missingText, /Subagent run not found/);
+  assert.equal(h.notifications.at(-1).level, "warning");
+
+  await h.emit("session_shutdown");
+});
+
+test("accepts both early handle ID and discovered supervisor run_id, and session_shutdown terminates live children", async (t) => {
+  const fx = setupFixture(t);
+  const signalFile = path.join(fx.tmpDir, "sigterm-shutdown.txt");
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 0,
+    tickIntervalMs: 25,
+    coalesceMs: 30,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  // With startupCheckMs=0, agent_spawn returns the early handle ID before meta.json exists.
+  const early = await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:120] dual-id check",
+  });
+  assert.match(early.details.run_id, /^run_/);
+
+  await waitFor(() => h.sentMessages.length >= 1, 2000);
+  const discoveredId = h.sentMessages[0].msg.details.runs[0].run_id;
+  assert.notEqual(discoveredId, early.details.run_id);
+
+  // Both early handle ID and discovered Go run_id resolve the same run in agent_status and /agents.
+  const byEarly = await h.callTool("agent_status", { run_id: early.details.run_id });
+  const byGoId = await h.callTool("agent_status", { run_id: discoveredId });
+  assert.equal(byEarly.details.run_id, discoveredId);
+  assert.equal(byGoId.details.run_id, discoveredId);
+  assert.equal(byEarly.details.handle_id, early.details.run_id);
+
+  const detailByEarly = await h.runCommand("agents", early.details.run_id);
+  assert.match(detailByEarly, new RegExp(discoveredId));
+
+  // Spawn a long worker, wait for its meta.json discovery (proving SIGTERM handler is registered),
+  // then verify session_shutdown sends SIGTERM, clears widget, and closes delivery.
+  const shutdownRun = await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirB,
+    prompt: `[DELAY:5000][SIGNAL_FILE:${signalFile}] shutdown worker`,
+  });
+  await waitFor(async () => {
+    const st = await h.callTool("agent_status", { run_id: shutdownRun.details.run_id });
+    return st.details.run_id !== shutdownRun.details.run_id;
+  }, 2000);
+  await h.emit("session_shutdown");
+  await waitFor(() => fs.existsSync(signalFile));
+  assert.equal(fs.readFileSync(signalFile, "utf8").trim(), "SIGTERM");
+  assert.equal(h.widgetCalls.at(-1).lines, undefined);
+  await sleep(100);
+  assert.equal(h.sentMessages.length, 1);
+});
+
+test("widget formats elapsed minutes as NmNs", async () => {
+  const { formatElapsed } = await import("../lib/ui.js");
+  assert.equal(formatElapsed(0), "0s");
+  assert.equal(formatElapsed(45_999), "45s");
+  assert.equal(formatElapsed(60_000), "1m0s");
+  assert.equal(formatElapsed(125_400), "2m5s");
+});

@@ -18,6 +18,7 @@
   },
   "files": [
     "extensions/",
+    "lib/",
     "skills/",
     "README.md",
     "LICENSE"
