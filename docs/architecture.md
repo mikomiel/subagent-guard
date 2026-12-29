@@ -8,9 +8,10 @@ unbounded memory growth or orphaned process trees.
 > **Status:** The core worker runner (`internal/config`, `internal/memguard`,
 > `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement,
 > ephemeral role staging, single-writer exclusion locks (`internal/sandbox`),
-> generic lifecycle hooks (`internal/hooks`), and CLI subcommands (`run`,
-> `continue`, `status`, `version`) are implemented. The stdio MCP server and
-> full Pi extension remain planned for subsequent pull requests.
+> generic lifecycle hooks (`internal/hooks`), the stdio MCP server
+> (`internal/mcpserver`), and CLI subcommands (`run`, `continue`, `status`,
+> `unlock`, `mcp`, `version`) are implemented. The full Pi extension ships
+> separately.
 
 ## Entrypoints
 
@@ -21,10 +22,16 @@ unbounded memory growth or orphaned process trees.
   - `run --config <path> --role <name> --workdir <dir> --prompt <text> [--wait-memory]`
   - `continue --config <path> --run-id <id> --prompt <text> [--workdir <dir>] [--wait-memory]`
   - `status --config <path> --run-id <id>`
+  - `unlock --config <path> --workdir <dir>`
+  - `mcp [--config <path>]` (falls back to `SUBAGENT_GUARD_CONFIG`)
   - `version` / `--version` / `-version` and `--help` / `-h`
-- **Stdio MCP server**: Planned mode over standard input/output exposing
-  bounded lifecycle operations without adding a network listener or accepting
-  arbitrary executable paths from clients.
+- **Stdio MCP server (`internal/mcpserver`)**: Serves 5 curated tools
+  (`subagent_spawn`, `subagent_status`, `subagent_wait`, `subagent_stop`,
+  `subagent_continue`) over standard input/output via
+  `github.com/modelcontextprotocol/go-sdk v1.9.1` with strict input validation,
+  panic recovery logged strictly to `stderr`, no network listener, and
+  separated `supervisor_evidence` vs `worker_output` (`untrusted: true`)
+  envelopes. See [docs/mcp.md](mcp.md).
 
 ## Configuration (`internal/config`)
 
@@ -114,7 +121,10 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
   lockfile with non-blocking `flock` on Unix (fail-closed on non-Unix).
   Readonly roles take no lock. Unproven exits call `Hold(runID)` to persist a
   durable `0600` `<key>.held.json` marker so future supervisor instances keep
-  refusing writes after `Manager.Close()` until an operator calls `ClearHeld`.
+  refusing writes after `Manager.Close()` until cleared explicitly via
+  `subagent-guard unlock --config <path> --workdir <dir>` (backed by
+  `Manager.ClearHeld` / `WriterLocker.ClearHeld`, refusing if a live writable
+  run is still active in that directory).
 
 ## Generic lifecycle hooks (`internal/hooks`)
 

@@ -10,7 +10,7 @@
 - A zero-dependency Pi package extension (`integrations/pi/`) for fenced background wakeups.
 - A stdio MCP server entrypoint alongside the supervisor CLI.
 
-> **Status:** The core worker runner (`internal/config`, `internal/memguard`, `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement with optional `allowed_workdir_roots` and durable unproven-exit `.held.json` writer locks (`internal/sandbox`), generic `pre_start`/`post_exit` hooks (`internal/hooks`), and CLI subcommands (`run`, `continue`, `status`, `version`, `--help`) are implemented. Live Bubblewrap tests stay skipped by default (`SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` opts in on an isolated Linux VM). The stdio MCP server and full Pi extension remain planned for subsequent changes.
+> **Status:** The core worker runner (`internal/config`, `internal/memguard`, `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement with optional `allowed_workdir_roots` and durable unproven-exit `.held.json` writer locks (`internal/sandbox`), generic `pre_start`/`post_exit` hooks (`internal/hooks`), the stdio MCP server (`internal/mcpserver`), and CLI subcommands (`run`, `continue`, `status`, `unlock`, `mcp`, `version`, `--help`) are implemented. Live Bubblewrap tests stay skipped by default (`SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` opts in on an isolated Linux VM). The full Pi extension ships separately.
 
 ## Install
 
@@ -54,7 +54,8 @@ subagent-guard --help
 
 ## Documentation and policies
 
-- [Architecture](docs/architecture.md) — planned and baseline component design, confinement model, hooks, and Pi integration.
+- [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
+- [MCP server](docs/mcp.md) — `subagent-guard mcp` stdio server, tool contracts, `unlock` CLI, and MCP Tasks evaluation.
 - [Pi integration](integrations/pi/README.md) — zero-dependency Pi extension and skill package.
 - [Contributing](CONTRIBUTING.md) — local checks, review policy, fork-PR CI workflow, and release flow.
 - [Security](SECURITY.md) — supported versions, private vulnerability reporting, and trust boundaries.

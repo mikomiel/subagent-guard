@@ -163,6 +163,8 @@ func (h *LockHandle) Hold(runID string) error {
 }
 
 // ClearHeld removes an operator-acknowledged durable unproven-exit hold marker.
+// It refuses when this locker or another process holds an active writer lock,
+// and releases a same-locker held reservation so the same Manager can admit new work.
 func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
 	abs, err := filepath.Abs(workdir)
 	if err != nil {
@@ -174,7 +176,47 @@ func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
 	} else if !errors.Is(rerr, os.ErrNotExist) {
 		return fmt.Errorf("resolve lock workdir: %w", rerr)
 	}
-	_, heldPath := lockPaths(stateDir, canonDir)
+	lockPath, heldPath := lockPaths(stateDir, canonDir)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if e, exists := l.entries[canonDir]; exists {
+		if !e.held && !e.released {
+			return fmt.Errorf("%w: active writer holds %s", ErrWriterLockHeld, canonDir)
+		}
+		if e.held && !e.released {
+			if err := os.Remove(heldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove held lock marker %s: %w", heldPath, err)
+			}
+			e.released = true
+			delete(l.entries, canonDir)
+			return unlockAndClose(e.file)
+		}
+	}
+
+	if _, serr := os.Stat(lockPath); serr == nil {
+		f, oerr := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+		if oerr != nil {
+			return fmt.Errorf("open writer lockfile %s: %w", lockPath, oerr)
+		}
+		if ferr := flockTryExclusive(f); ferr != nil {
+			_ = f.Close()
+			if errors.Is(ferr, ErrWriterLockHeld) {
+				return fmt.Errorf("%w: %s", ErrWriterLockHeld, canonDir)
+			}
+			return fmt.Errorf("lock workspace: %w", ferr)
+		}
+		remErr := os.Remove(heldPath)
+		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			_ = unlockAndClose(f)
+			return fmt.Errorf("remove held lock marker %s: %w", heldPath, remErr)
+		}
+		return unlockAndClose(f)
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return fmt.Errorf("stat writer lockfile %s: %w", lockPath, serr)
+	}
+
 	if err := os.Remove(heldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove held lock marker %s: %w", heldPath, err)
 	}
