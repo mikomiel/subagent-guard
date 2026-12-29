@@ -1,7 +1,12 @@
 package buildinfo
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -74,5 +79,88 @@ func TestVersionReturnsNonEmpty(t *testing.T) {
 	t.Parallel()
 	if got := Version(); got == "" {
 		t.Fatal("Version() returned empty string")
+	}
+}
+
+func TestTaggedGitCheckoutStampsMainVersion(t *testing.T) {
+	t.Parallel()
+
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+	goPath, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not found in PATH")
+	}
+
+	repoDir := t.TempDir()
+	homeDir := t.TempDir()
+	outDir := t.TempDir()
+
+	goMod := "module example.test/tagged\n\ngo 1.27.5\n"
+	mainGo := `package main
+
+import (
+	"fmt"
+	"os"
+	"runtime/debug"
+)
+
+func main() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		os.Exit(1)
+	}
+	fmt.Println(info.Main.Version)
+}
+`
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte(mainGo), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	env := append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"HOME="+homeDir,
+		"GOWORK=off",
+		"GOTOOLCHAIN=local",
+	)
+	runCmd := func(name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = repoDir
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v failed: %v\n%s", name, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runCmd(gitPath, "init")
+	runCmd(gitPath, "add", "go.mod", "main.go")
+	runCmd(gitPath, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+	runCmd(gitPath, "tag", "v0.0.1")
+
+	binName := "tagged"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(outDir, binName)
+	runCmd(goPath, "build", "-o", binPath, ".")
+
+	gotMain := runCmd(binPath)
+	if gotMain != "v0.0.1" {
+		t.Fatalf("Main.Version = %q, want %q", gotMain, "v0.0.1")
+	}
+	gotRelease := versionFrom(func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{Main: debug.Module{Version: gotMain}}, true
+	})
+	if gotRelease != "0.0.1" {
+		t.Fatalf("versionFrom(%q) = %q, want %q", gotMain, gotRelease, "0.0.1")
 	}
 }

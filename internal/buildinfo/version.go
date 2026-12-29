@@ -10,6 +10,11 @@ const devVersion = "dev"
 
 // Version returns the embedded module version without a leading "v", or "dev"
 // when the binary has no release version metadata.
+//
+// Go 1.24+ (go 1.27.5 in go.mod) automatically stamps the checked-out Git tag
+// (vX.Y.Z) into debug.BuildInfo.Main.Version on unmodified tagged builds, which
+// covers both `go install ...@vX.Y.Z` and mikomiel/merge-guard/actions/release-go.
+// Only untagged or dirty development builds report "(devel)" and map to "dev".
 func Version() string {
 	return versionFrom(debug.ReadBuildInfo)
 }

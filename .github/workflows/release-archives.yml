@@ -32,7 +32,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      # The tag exists only on this runner. Go reads the program version from it.
+      # Go 1.24+ (go 1.27.5) embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
+      # The tag exists only on this runner.
       - run: git tag v0.0.1
       - name: Build release archives
         uses: mikomiel/merge-guard/actions/release-go@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
