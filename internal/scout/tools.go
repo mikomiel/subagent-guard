@@ -237,7 +237,7 @@ func (t *Toolbox) execRead(ctx context.Context, raw []byte) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		line, lineTrunc, readErr := readBoundedLine(reader, maxReadLineBytes)
+		line, lineTrunc, readErr := readBoundedLine(ctx, reader, maxReadLineBytes)
 		if len(line) > 0 && lineNo >= startLine {
 			clean := sanitizeUTF8(strings.TrimSuffix(line, "\r"))
 			if lineTrunc {
@@ -356,7 +356,7 @@ func (t *Toolbox) execGrep(ctx context.Context, raw []byte) (string, error) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			line, _, rerr := readBoundedLine(reader, maxReadLineBytes)
+			line, _, rerr := readBoundedLine(ctx, reader, maxReadLineBytes)
 			if len(line) > 0 {
 				trimmed := strings.TrimSuffix(line, "\r")
 				if re.MatchString(trimmed) {
@@ -378,6 +378,9 @@ func (t *Toolbox) execGrep(ctx context.Context, raw []byte) (string, error) {
 				break
 			}
 			if rerr != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				break
 			}
 		}
@@ -427,6 +430,8 @@ func (t *Toolbox) execFind(ctx context.Context, raw []byte) (string, error) {
 	lowerSub := strings.ToLower(args.Pattern)
 
 	entries := make([]string, 0)
+	truncated := false
+	errStop := errors.New("stop walk")
 	walkErr := fs.WalkDir(t.root.FS(), rel, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return nil
@@ -457,6 +462,10 @@ func (t *Toolbox) execFind(ctx context.Context, raw []byte) (string, error) {
 				return nil
 			}
 		}
+		if len(entries) >= maxRes {
+			truncated = true
+			return errStop
+		}
 		label := p
 		if d.IsDir() {
 			label += "/"
@@ -464,17 +473,12 @@ func (t *Toolbox) execFind(ctx context.Context, raw []byte) (string, error) {
 		entries = append(entries, sanitizeUTF8(label))
 		return nil
 	})
-	if walkErr != nil {
+	if walkErr != nil && !errors.Is(walkErr, errStop) {
 		return "", walkErr
 	}
 	slices.Sort(entries)
 
 	var out strings.Builder
-	truncated := false
-	if len(entries) > maxRes {
-		entries = entries[:maxRes]
-		truncated = true
-	}
 	for _, entry := range entries {
 		line := entry + "\n"
 		if out.Len()+len(line) > maxToolOutputBytes {
@@ -641,10 +645,13 @@ func readProbe(r io.Reader) ([]byte, error) {
 	return buf[:n], nil
 }
 
-func readBoundedLine(r *bufio.Reader, limit int) (string, bool, error) {
+func readBoundedLine(ctx context.Context, r *bufio.Reader, limit int) (string, bool, error) {
 	var buf []byte
 	truncated := false
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", truncated, err
+		}
 		chunk, err := r.ReadSlice('\n')
 		if len(chunk) > 0 {
 			end := len(chunk)
