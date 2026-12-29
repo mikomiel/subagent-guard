@@ -5,10 +5,11 @@ It separates protocol handling, admission control, process supervision, and
 filesystem confinement so constrained hosts can run delegated tasks without
 unbounded memory growth or orphaned process trees.
 
-> **Baseline note:** The initial bootstrap release ships the CLI skeleton
-> (`--version`, `version`, `--help`), build metadata helper, Pi package
-> baseline, and release/policy automation. The subsystem designs below define
-> the architecture implemented across subsequent pull requests.
+> **Status:** The core worker runner (`internal/config`, `internal/memguard`,
+> `internal/procgroup`, `internal/runner`) and CLI subcommands (`run`,
+> `continue`, `status`, `version`) are implemented. Bubblewrap confinement,
+> single-writer workspace locking, lifecycle hooks, the stdio MCP server, and
+> the full Pi extension remain planned for subsequent pull requests.
 
 ## Entrypoints
 
@@ -16,77 +17,83 @@ unbounded memory growth or orphaned process trees.
   `run(ctx, args, stdout, stderr) int` function using `flag.NewFlagSet` and
   `signal.NotifyContext` for `SIGINT`/`SIGTERM`. Writes machine-readable JSON
   to `stdout` and human diagnostics to `stderr`.
+  - `run --config <path> --role <name> --workdir <dir> --prompt <text> [--wait-memory]`
+  - `continue --config <path> --run-id <id> --prompt <text> [--workdir <dir>] [--wait-memory]`
+  - `status --config <path> --run-id <id>`
+  - `version` / `--version` / `-version` and `--help` / `-h`
 - **Stdio MCP server**: Planned mode over standard input/output exposing
-  bounded lifecycle operations (`start`, `status`, `summary`, `stop`) without
-  adding a network listener or accepting arbitrary executable paths from
-  clients.
+  bounded lifecycle operations without adding a network listener or accepting
+  arbitrary executable paths from clients.
 
-## Memory admission guard
+## Configuration (`internal/config`)
 
-Before admitting a new worker, the supervisor reads `/proc/meminfo` and checks
-`MemAvailable` against a configured minimum floor plus a per-worker reserve.
-If `/proc/meminfo` is missing, unreadable, or below the floor, admission fails
-closed with a structured error.
+`config.LoadFile` and `config.Parse` read bounded JSON (`<= 1 MiB`) using Go
+1.27's `encoding/json/v2` with `RejectUnknownMembers(true)` and duplicate-key
+rejection. Negative integer values and explicit `null` values are rejected
+before defaults apply for `0`. Role executables come strictly from operator
+configuration ([examples/subagent-guard.json](../examples/subagent-guard.json)),
+never from caller prompts.
 
-For Node-based workers, the supervisor injects a bounded `NODE_OPTIONS` heap
-cap (`--max-old-space-size=...`) derived from configuration so a single worker
-cannot exhaust host memory before the guard reacts.
+## Memory admission guard (`internal/memguard`)
 
-## POSIX process-group reaping and proven-exit accounting
+Before admitting a new worker, `memguard.Guard` reads `/proc/meminfo` (bounded
+to 64 KiB) and checks `MemAvailable` against `min_available_mb` plus the
+summed `max_heap_mb` reserve of active runs and the incoming run. If
+`/proc/meminfo` is missing, unreadable, invalid, or below the floor, admission
+fails closed (or polls until headroom recovers when `--wait-memory` is set).
 
-Each worker runs in its own POSIX process group (`setpgid`). Shutdown and
+For Node-based workers, `memguard.ApplyNodeOptions` strips any existing
+`--max-old-space-size` flag from `NODE_OPTIONS` and sets
+`--max-old-space-size=<max_heap_mb>`. When `cgroup_memory_max` is enabled,
+`memguard.WrapCgroupMemoryMax` prepends a `systemd-run --user --scope` wrapper
+with `MemoryMax=<max_heap_mb + 64>M`.
+
+## POSIX process-group reaping and proven-exit accounting (`internal/procgroup`)
+
+Each worker runs in its own POSIX session (`Setsid: true`). Shutdown and
 timeout handling signal the entire group (`SIGTERM`, grace window, then
-`SIGKILL`) instead of only the immediate child PID.
+`SIGKILL`). Leftover group members are sent `SIGKILL` even after a normal
+leader exit.
 
-Run state records exit only after the supervisor observes process termination
-and confirms the process group is empty (proven-exit accounting). A lost
-connection or client disconnect does not mark a run finished while descendants
-remain alive.
+`procgroup.Run` marks `ExitState = "proven"` only when `syscall.Kill(-pid, 0)`
+confirms `ESRCH` and pipe draining finishes without hitting `exec.ErrWaitDelay`.
+Otherwise `ExitState = "unproven"`, preventing `continue` from resuming on an
+ambiguous state.
 
-## Constant-memory NDJSON stream reduction
+## Constant-memory NDJSON stream reduction (`internal/runner/reducer.go`)
 
-Workers emit line-delimited JSON (NDJSON) events. The supervisor reduces event
-streams incrementally in constant memory, keeping only bounded ring buffers and
-summary counters (status, last event, byte/line counts, bounded tail lines, and
-exit metadata) rather than buffering full transcripts in RAM.
+`runner.StreamReducer` implements `io.Writer` with a fixed rolling line buffer
+(`64 KiB`, dropping oversized line tails until `\n`), an optional capped raw
+spill log (`16 MiB` default), and valid UTF-8 truncation on `FinalReply`. It
+incrementally tracks `Turns`, `LastTool`, `Usage`, `Lines`, `Bytes`,
+`MalformedLines`, and `OversizedLines` in constant memory.
 
-## Fail-closed Bubblewrap confinement and workspace locking
+## Supervisor manager and Git observation (`internal/runner`)
 
-On Linux, workers run under Bubblewrap (`bwrap`) with an explicit allowlist of
-read-only system paths, a minimal synthetic environment, unshared namespaces,
-and a single bound workspace directory. Missing `bwrap` or failed namespace
-setup denies execution; there is no unconfined fallback.
+`runner.Manager` enforces `max_concurrent` slots, allocates `0700` per-run
+directories (`session.jsonl`, `output.ndjson`, bounded `stderr.log`, atomic
+`meta.json` at `0600`), builds an explicit minimal environment (`PATH`, `HOME`,
+`TMPDIR`, `LANG`, `NODE_OPTIONS`), and persists run state so `status` and
+`continue` work across separate CLI invocations with zero idle RAM between
+runs. `WrapCommand` provides the seam for confinement, locking, and hooks.
 
-Before launching a writable worker, the supervisor acquires an exclusive
-single-writer directory lock on the workspace so concurrent runs cannot
-corrupt shared state.
+`runner.ObserveWorkspace` runs bounded read-only `git status --porcelain=v1 -z -uall`
+and `git diff --shortstat` commands before and after each run to record
+supervisor-observed `changed_paths` without trusting worker self-reports.
 
-## Generic lifecycle hooks
+`runner.BuildPiArgv` builds an isolated headless Pi command (`--mode json -p
+--no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files
+--no-approve`) and inserts `--` before prompts starting with `-`.
 
-Two optional, operator-configured hooks run on the supervisor host with JSON
-metadata supplied on `stdin`:
+## Planned confinement, hooks, and Pi integration
 
-- **`pre_start`**: Runs before worker launch. A non-zero exit code denies
-  execution with the hook's status recorded as a diagnostic on `stderr`.
-- **`post_exit`**: Runs after proven exit for cleanup, notifications, or audit
-  logging.
-
-Hook paths come strictly from operator configuration (see
-[examples/subagent-guard.json](../examples/subagent-guard.json) and
-[examples/hooks/pre-start.sh](../examples/hooks/pre-start.sh)), never from MCP
-or CLI client inputs.
-
-## Pi integration (`integrations/pi/`)
-
-`integrations/pi/` provides a zero-dependency ES module Pi package
-(`subagent-guard-pi`) containing:
-
-- `extensions/index.js` — extension entrypoint designed to deliver fenced
-  background wakeup messages without blocking the foreground session.
-- `skills/subagent-workflow/SKILL.md` — concise operator and agent workflow
-  guidance for delegating and reconciling background runs.
-
-The package is tested with `node --test` and packed cleanly into
-`subagent-guard-pi-<version>.tgz` by `scripts/pack_pi.py`, which injects the
-release version and root `LICENSE` in a temporary staging directory while
-excluding test files.
+- **Fail-closed Bubblewrap confinement and workspace locking**: Planned Linux
+  `bwrap` mount/environment allowlist and exclusive single-writer directory
+  locking attached through `Options.WrapCommand`.
+- **Generic lifecycle hooks**: Optional operator-configured `pre_start` and
+  `post_exit` hooks receiving JSON metadata on `stdin` (see
+  [examples/hooks/pre-start.sh](../examples/hooks/pre-start.sh)).
+- **Pi integration (`integrations/pi/`)**: Zero-dependency ES module package
+  (`subagent-guard-pi`) containing `extensions/index.js` and
+  `skills/subagent-workflow/SKILL.md`, tested with `node --test` and packed
+  by `scripts/pack_pi.py` into `subagent-guard-pi-<version>.tgz`.

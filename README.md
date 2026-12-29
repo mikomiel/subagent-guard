@@ -10,7 +10,7 @@
 - A zero-dependency Pi package extension (`integrations/pi/`) for fenced background wakeups.
 - A stdio MCP server entrypoint alongside the supervisor CLI.
 
-> **Status:** This repository is at its initial open-source bootstrap baseline. The CLI currently implements version and help output (`subagent-guard --version`, `subagent-guard version`, `subagent-guard --help`), and `integrations/pi/` provides the package baseline and archive tooling. The supervisor, confinement, hook, and MCP subsystems are documented in [docs/architecture.md](docs/architecture.md) and tracked for subsequent changes.
+> **Status:** The core worker runner (`internal/config`, `internal/memguard`, `internal/procgroup`, `internal/runner`) and CLI subcommands (`run`, `continue`, `status`, `version`, `--help`) are implemented, and `integrations/pi/` provides the package baseline and archive tooling. Bubblewrap confinement, single-writer workspace locking, lifecycle hooks, the stdio MCP server, and the full Pi extension are documented in [docs/architecture.md](docs/architecture.md) and tracked for subsequent changes.
 
 ## Install
 

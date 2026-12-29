@@ -1,0 +1,431 @@
+// Package config parses and validates subagent-guard JSON configuration files.
+package config
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+const (
+	// MaxConfigBytes caps configuration file and payload size at 1 MiB.
+	MaxConfigBytes = 1 << 20
+
+	DefaultMaxConcurrent  = 3
+	DefaultMinAvailableMB = 1024
+	DefaultMaxOutputBytes = 65536
+	DefaultGracePeriodMS  = 3000
+	DefaultMaxHeapMB      = 512
+	DefaultTimeoutS       = 300
+
+	minConcurrent  = 1
+	maxConcurrent  = 64
+	minAvailableMB = 64
+	minOutputBytes = 1024
+	maxOutputBytes = 16777216
+	minGraceMS     = 50
+	maxGraceMS     = 60000
+	minHeapMB      = 64
+	maxHeapMB      = 65536
+	minTimeoutS    = 1
+	maxTimeoutS    = 86400
+)
+
+var (
+	roleNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	toolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+
+	validEfforts = map[string]bool{
+		"":       true,
+		"low":    true,
+		"medium": true,
+		"high":   true,
+	}
+)
+
+// Config defines supervisor limits and configured worker roles.
+type Config struct {
+	MaxConcurrent   int
+	MinAvailableMB  int
+	MaxOutputBytes  int
+	GracePeriodMS   int
+	StateDir        string
+	CgroupMemoryMax bool
+	Roles           map[string]RoleConfig
+}
+
+// RoleConfig defines one operator-approved worker role.
+// Executables come strictly from configuration, never from caller prompts.
+type RoleConfig struct {
+	Backend   string
+	Command   []string
+	Provider  string
+	Model     string
+	Effort    string
+	Readonly  bool
+	Tools     []string
+	MaxHeapMB int
+	TimeoutS  int
+}
+
+// DefaultStateDir returns the per-user temporary state directory.
+func DefaultStateDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("subagent-guard-%d", os.Getuid()))
+}
+
+// EffectiveStateDir returns StateDir when set, otherwise DefaultStateDir.
+func (c Config) EffectiveStateDir() string {
+	if c.StateDir != "" {
+		return c.StateDir
+	}
+	return DefaultStateDir()
+}
+
+// ValidRoleName reports whether name matches the allowed role identifier grammar.
+func ValidRoleName(name string) bool {
+	return roleNameRE.MatchString(name)
+}
+
+type rawConfig struct {
+	MaxConcurrent   jsontext.Value `json:"max_concurrent"`
+	MinAvailableMB  jsontext.Value `json:"min_available_mb"`
+	MaxOutputBytes  jsontext.Value `json:"max_output_bytes"`
+	GracePeriodMS   jsontext.Value `json:"grace_period_ms"`
+	StateDir        jsontext.Value `json:"state_dir"`
+	CgroupMemoryMax jsontext.Value `json:"cgroup_memory_max"`
+	Roles           jsontext.Value `json:"roles"`
+}
+
+type rawRole struct {
+	Backend   jsontext.Value `json:"backend"`
+	Command   jsontext.Value `json:"command"`
+	Provider  jsontext.Value `json:"provider"`
+	Model     jsontext.Value `json:"model"`
+	Effort    jsontext.Value `json:"effort"`
+	Readonly  jsontext.Value `json:"readonly"`
+	Tools     jsontext.Value `json:"tools"`
+	MaxHeapMB jsontext.Value `json:"max_heap_mb"`
+	TimeoutS  jsontext.Value `json:"timeout_s"`
+}
+
+// LoadFile reads and validates a JSON configuration file up to MaxConfigBytes.
+func LoadFile(path string) (cfg Config, err error) {
+	if strings.TrimSpace(path) == "" {
+		return Config{}, errors.New("config path is required")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("open config: %w", err)
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close config: %w", cerr)
+		}
+	}()
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxConfigBytes+1))
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	if len(data) > MaxConfigBytes {
+		return Config{}, fmt.Errorf("config exceeds maximum size of %d bytes", MaxConfigBytes)
+	}
+	return Parse(data)
+}
+
+// Parse strictly decodes and validates JSON configuration bytes.
+func Parse(data []byte) (Config, error) {
+	if len(data) > MaxConfigBytes {
+		return Config{}, fmt.Errorf("config exceeds maximum size of %d bytes", MaxConfigBytes)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return Config{}, errors.New("config must be a JSON object")
+	}
+
+	var raw rawConfig
+	if err := jsonv2.Unmarshal(data, &raw, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return Config{}, fmt.Errorf("decode config: %w", err)
+	}
+
+	maxConc, err := decodeIntDefault("max_concurrent", raw.MaxConcurrent, DefaultMaxConcurrent, minConcurrent, maxConcurrent)
+	if err != nil {
+		return Config{}, err
+	}
+	minAvail, err := decodeIntDefault("min_available_mb", raw.MinAvailableMB, DefaultMinAvailableMB, minAvailableMB, 0)
+	if err != nil {
+		return Config{}, err
+	}
+	maxOut, err := decodeIntDefault("max_output_bytes", raw.MaxOutputBytes, DefaultMaxOutputBytes, minOutputBytes, maxOutputBytes)
+	if err != nil {
+		return Config{}, err
+	}
+	graceMS, err := decodeIntDefault("grace_period_ms", raw.GracePeriodMS, DefaultGracePeriodMS, minGraceMS, maxGraceMS)
+	if err != nil {
+		return Config{}, err
+	}
+	stateDir, err := decodeStringOptional("state_dir", raw.StateDir)
+	if err != nil {
+		return Config{}, err
+	}
+	if stateDir != "" {
+		if strings.TrimSpace(stateDir) == "" {
+			return Config{}, errors.New("state_dir must not be whitespace only")
+		}
+		if strings.ContainsRune(stateDir, '\x00') {
+			return Config{}, errors.New("state_dir must not contain NUL bytes")
+		}
+		stateDir = filepath.Clean(stateDir)
+	}
+	cgroupMax, err := decodeBoolOptional("cgroup_memory_max", raw.CgroupMemoryMax)
+	if err != nil {
+		return Config{}, err
+	}
+
+	roles, err := decodeRoles(raw.Roles)
+	if err != nil {
+		return Config{}, err
+	}
+
+	return Config{
+		MaxConcurrent:   maxConc,
+		MinAvailableMB:  minAvail,
+		MaxOutputBytes:  maxOut,
+		GracePeriodMS:   graceMS,
+		StateDir:        stateDir,
+		CgroupMemoryMax: cgroupMax,
+		Roles:           roles,
+	}, nil
+}
+
+func decodeRoles(raw jsontext.Value) (map[string]RoleConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("roles is required")
+	}
+	if isJSONNull(trimmed) {
+		return nil, errors.New("roles must not be null")
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("roles must be a JSON object")
+	}
+
+	var rawMap map[string]jsontext.Value
+	if err := jsonv2.Unmarshal(trimmed, &rawMap, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return nil, fmt.Errorf("decode roles: %w", err)
+	}
+	if len(rawMap) == 0 {
+		return nil, errors.New("roles must contain at least one role")
+	}
+
+	roles := make(map[string]RoleConfig, len(rawMap))
+	for name, entry := range rawMap {
+		if !roleNameRE.MatchString(name) {
+			return nil, fmt.Errorf("invalid role name %q", name)
+		}
+		role, err := decodeRole(name, entry)
+		if err != nil {
+			return nil, err
+		}
+		roles[name] = role
+	}
+	return roles, nil
+}
+
+func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || isJSONNull(trimmed) || trimmed[0] != '{' {
+		return RoleConfig{}, fmt.Errorf("role %q must be a JSON object", name)
+	}
+
+	var rr rawRole
+	if err := jsonv2.Unmarshal(trimmed, &rr, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return RoleConfig{}, fmt.Errorf("decode role %q: %w", name, err)
+	}
+
+	backend, err := decodeStringOptional("roles."+name+".backend", rr.Backend)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	if backend != "pi" && backend != "command" {
+		return RoleConfig{}, fmt.Errorf("role %q backend must be \"pi\" or \"command\"", name)
+	}
+
+	command, err := decodeStringSliceOptional("roles."+name+".command", rr.Command)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	switch backend {
+	case "command":
+		if len(command) == 0 {
+			return RoleConfig{}, fmt.Errorf("role %q command is required for backend \"command\"", name)
+		}
+		if strings.TrimSpace(command[0]) == "" {
+			return RoleConfig{}, fmt.Errorf("role %q command executable must not be empty", name)
+		}
+		for i, arg := range command {
+			if strings.ContainsRune(arg, '\x00') {
+				return RoleConfig{}, fmt.Errorf("role %q command[%d] must not contain NUL bytes", name, i)
+			}
+		}
+	case "pi":
+		if len(command) > 0 {
+			return RoleConfig{}, fmt.Errorf("role %q command is forbidden for backend \"pi\"", name)
+		}
+	}
+
+	provider, err := decodeStringOptional("roles."+name+".provider", rr.Provider)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	if strings.ContainsRune(provider, '\x00') {
+		return RoleConfig{}, fmt.Errorf("role %q provider must not contain NUL bytes", name)
+	}
+
+	model, err := decodeStringOptional("roles."+name+".model", rr.Model)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	if strings.ContainsRune(model, '\x00') {
+		return RoleConfig{}, fmt.Errorf("role %q model must not contain NUL bytes", name)
+	}
+
+	effort, err := decodeStringOptional("roles."+name+".effort", rr.Effort)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	if !validEfforts[effort] {
+		return RoleConfig{}, fmt.Errorf("role %q effort must be \"\", \"low\", \"medium\", or \"high\"", name)
+	}
+
+	readonly, err := decodeBoolOptional("roles."+name+".readonly", rr.Readonly)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+
+	tools, err := decodeStringSliceOptional("roles."+name+".tools", rr.Tools)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	for _, tool := range tools {
+		if !toolNameRE.MatchString(tool) {
+			return RoleConfig{}, fmt.Errorf("role %q has invalid tool name %q", name, tool)
+		}
+	}
+
+	heap, err := decodeIntDefault("roles."+name+".max_heap_mb", rr.MaxHeapMB, DefaultMaxHeapMB, minHeapMB, maxHeapMB)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	timeout, err := decodeIntDefault("roles."+name+".timeout_s", rr.TimeoutS, DefaultTimeoutS, minTimeoutS, maxTimeoutS)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+
+	return RoleConfig{
+		Backend:   backend,
+		Command:   command,
+		Provider:  provider,
+		Model:     model,
+		Effort:    effort,
+		Readonly:  readonly,
+		Tools:     tools,
+		MaxHeapMB: heap,
+		TimeoutS:  timeout,
+	}, nil
+}
+
+func isJSONNull(trimmed []byte) bool {
+	return bytes.Equal(trimmed, []byte("null"))
+}
+
+func decodeIntDefault(field string, raw jsontext.Value, def, minVal, maxVal int) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return def, nil
+	}
+	if isJSONNull(trimmed) {
+		return 0, fmt.Errorf("%s must not be null", field)
+	}
+	var v int
+	if err := jsonv2.Unmarshal(trimmed, &v); err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("%s must not be negative", field)
+	}
+	if v == 0 {
+		return def, nil
+	}
+	if v < minVal {
+		return 0, fmt.Errorf("%s must be >= %d", field, minVal)
+	}
+	if maxVal > 0 && v > maxVal {
+		return 0, fmt.Errorf("%s must be <= %d", field, maxVal)
+	}
+	return v, nil
+}
+
+func decodeStringOptional(field string, raw jsontext.Value) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", nil
+	}
+	if isJSONNull(trimmed) {
+		return "", fmt.Errorf("%s must not be null", field)
+	}
+	var v string
+	if err := jsonv2.Unmarshal(trimmed, &v); err != nil {
+		return "", fmt.Errorf("invalid %s: %w", field, err)
+	}
+	return v, nil
+}
+
+func decodeBoolOptional(field string, raw jsontext.Value) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	if isJSONNull(trimmed) {
+		return false, fmt.Errorf("%s must not be null", field)
+	}
+	var v bool
+	if err := jsonv2.Unmarshal(trimmed, &v); err != nil {
+		return false, fmt.Errorf("invalid %s: %w", field, err)
+	}
+	return v, nil
+}
+
+func decodeStringSliceOptional(field string, raw jsontext.Value) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if isJSONNull(trimmed) {
+		return nil, fmt.Errorf("%s must not be null", field)
+	}
+	var rawElems []jsontext.Value
+	if err := jsonv2.Unmarshal(trimmed, &rawElems); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", field, err)
+	}
+	out := make([]string, 0, len(rawElems))
+	for i, elem := range rawElems {
+		et := bytes.TrimSpace(elem)
+		if isJSONNull(et) {
+			return nil, fmt.Errorf("%s[%d] must not be null", field, i)
+		}
+		var s string
+		if err := jsonv2.Unmarshal(et, &s); err != nil {
+			return nil, fmt.Errorf("invalid %s[%d]: %w", field, i, err)
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
