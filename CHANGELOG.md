@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0](https://github.com/mikomiel/subagent-guard/compare/v0.2.0...v0.3.0) (2026-12-29)
+
+
+### Features
+
+* **backend:** add pure-Go os.Root read-only scout backend ([#15](https://github.com/mikomiel/subagent-guard/issues/15)) ([4ca75ed](https://github.com/mikomiel/subagent-guard/commit/4ca75edb9846f03d976ab7afb0984c70cccf1316)), refs [#6](https://github.com/mikomiel/subagent-guard/issues/6)
+* **mcp:** add stdio MCP server mode and unlock CLI command ([#13](https://github.com/mikomiel/subagent-guard/issues/13)) ([b627f3e](https://github.com/mikomiel/subagent-guard/commit/b627f3e3e3c1da7c7c51d6afa5bba960599f8f0a)), refs [#5](https://github.com/mikomiel/subagent-guard/issues/5)
+* **pi:** thin zero-dep Pi extension, fenced wakeups, write guard, and skill ([#14](https://github.com/mikomiel/subagent-guard/issues/14)) ([83f5e2e](https://github.com/mikomiel/subagent-guard/commit/83f5e2ed7dba9747c51f63a7dc6b9c196304e689)), refs [#4](https://github.com/mikomiel/subagent-guard/issues/4)
+* **sandbox:** add fail-closed Bubblewrap confinement, writer locks, and lifecycle hooks ([673675b](https://github.com/mikomiel/subagent-guard/commit/673675bcb708fc93f411d39417b99f0c11136968)), refs [#3](https://github.com/mikomiel/subagent-guard/issues/3)
+* **sandbox:** fail-closed Bubblewrap confinement, writer locks, and lifecycle hooks ([98a58ab](https://github.com/mikomiel/subagent-guard/commit/98a58abc483b583db7b463159f6290f735431f3c))
+
+
+### Bug Fixes
+
+* **sandbox:** harden git pointer validation, workdir bounds, and durable holds ([d670dac](https://github.com/mikomiel/subagent-guard/commit/d670dac32ce3ae7a937f3410758c018492cf55f2)), refs [#3](https://github.com/mikomiel/subagent-guard/issues/3)
+
 ## [0.2.0](https://github.com/mikomiel/subagent-guard/compare/v0.1.0...v0.2.0) (2026-12-29)
 
 
