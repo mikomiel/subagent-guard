@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import subagentGuard from "../extensions/index.js";
+import { loadOperatorConfig } from "../lib/config.js";
 import { isWithinDir, pathsOverlap } from "../lib/guard.js";
 
 function sleep(ms) {
@@ -1450,4 +1451,216 @@ test("deterministically recovers held completions after cancelled /tree or switc
   assert.equal(h2.sentMessages.length, 2, "agent_start must release cancelled preflight");
 
   await h2.emit("session_shutdown");
+});
+
+test("loadOperatorConfig defaults readonly=true for scout backend and rejects readonly=false", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-scout-cfg-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const validPath = path.join(dir, "valid.json");
+  fs.writeFileSync(
+    validPath,
+    JSON.stringify({
+      roles: {
+        scout: { backend: "scout" },
+        explicit_scout: { backend: "scout", readonly: true },
+        pi_default: { backend: "pi" },
+      },
+    }),
+  );
+  const cfg = loadOperatorConfig(validPath, dir);
+  assert.equal(cfg.roles.get("scout")?.readonly, true);
+  assert.equal(cfg.roles.get("explicit_scout")?.readonly, true);
+  assert.equal(cfg.roles.get("pi_default")?.readonly, false);
+
+  const badPath = path.join(dir, "bad.json");
+  fs.writeFileSync(
+    badPath,
+    JSON.stringify({
+      roles: {
+        scout: { backend: "scout", readonly: false },
+      },
+    }),
+  );
+  assert.throws(
+    () => loadOperatorConfig(badPath, dir),
+    /SUBAGENT_CONFIG_ERROR:.*readonly must be true for scout backend/,
+  );
+});
+
+test("discoverMeta refuses spawn/continue cross-binding and ignores parent_run_id meta on spawn", async (t) => {
+  const fx = setupFixture(t);
+
+  const h = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 180,
+    tickIntervalMs: 20,
+    coalesceMs: 120,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  // Seed one completed parent run on role=scout, workdir=workdirA.
+  const parent = await h.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:30] seed-parent",
+  });
+  await waitFor(async () => {
+    const st = await h.callTool("agent_status", { run_id: parent.details.run_id });
+    return st.details.supervisor_evidence.state === "completed";
+  }, 3000);
+  await waitFor(() => h.sentMessages.length >= 1, 3000);
+  await h.emit("session_shutdown");
+
+  // Re-run with startupCheckMs=0 and launch concurrent spawn + continue on same role & workdir.
+  const h2 = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h2.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 0,
+    tickIntervalMs: 20,
+    coalesceMs: 120,
+  });
+  await h2.emit("session_start");
+  await h2.callTool("subagent_enable", {});
+
+  // Seed a fresh parent inside h2 so continueRun finds it in aliasToRun.
+  const p2 = await h2.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:30] p2-parent",
+  });
+  await waitFor(async () => {
+    const st = await h2.callTool("agent_status", { run_id: p2.details.run_id });
+    return st.details.supervisor_evidence.state === "completed";
+  }, 3000);
+  const p2Id = (await h2.callTool("agent_status", { run_id: p2.details.run_id })).details.run_id;
+
+  const [freshSpawn, contRun] = await Promise.all([
+    h2.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirA,
+      prompt: "[DELAY:140] concurrent-spawn",
+    }),
+    h2.callTool("agent_continue", {
+      run_id: p2Id,
+      prompt: "[DELAY:140] concurrent-continue",
+    }),
+  ]);
+  assert.match(freshSpawn.details.run_id, /^run_/);
+  assert.match(contRun.details.run_id, /^run_/);
+
+  await waitFor(async () => {
+    const s1 = await h2.callTool("agent_status", { run_id: freshSpawn.details.run_id });
+    const s2 = await h2.callTool("agent_status", { run_id: contRun.details.run_id });
+    return (
+      s1.details.supervisor_evidence.state === "completed" &&
+      s2.details.supervisor_evidence.state === "completed"
+    );
+  }, 3000);
+
+  const stSpawn = await h2.callTool("agent_status", { run_id: freshSpawn.details.run_id });
+  const stCont = await h2.callTool("agent_status", { run_id: contRun.details.run_id });
+  assert.match(stSpawn.details.worker_output.final_reply, /concurrent-spawn/);
+  assert.equal(stSpawn.details.parent_run_id, undefined);
+  assert.match(stCont.details.worker_output.final_reply, /concurrent-continue/);
+  assert.equal(stCont.details.parent_run_id, p2Id);
+  assert.notEqual(stSpawn.details.run_id, stCont.details.run_id);
+  await h2.emit("session_shutdown");
+
+  // Single unbound spawn must ignore a foreign meta.json carrying parent_run_id.
+  const decoyId = "decoy1234567890a";
+  const decoyDir = path.join(fx.stateDir, "runs", decoyId);
+  const h3 = createHarness({ cwd: fx.workdirB });
+  const delayBin = path.join(fx.tmpDir, "delayed-meta-mock.mjs");
+  fs.writeFileSync(
+    delayBin,
+    `#!/usr/bin/env node
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write(JSON.stringify({ name: "subagent-guard", version: "0.2.0-test" }) + "\\n");
+  process.exit(0);
+}
+const cfg = JSON.parse(fs.readFileSync(args[args.indexOf("--config") + 1], "utf8"));
+const workdir = args[args.indexOf("--workdir") + 1];
+const role = args[args.indexOf("--role") + 1];
+const prompt = args[args.indexOf("--prompt") + 1];
+const decoyDir = path.join(cfg.state_dir, "runs", "${decoyId}");
+fs.mkdirSync(decoyDir, { recursive: true });
+fs.writeFileSync(path.join(decoyDir, "meta.json"), JSON.stringify({
+  run_id: "${decoyId}",
+  parent_run_id: "foreignparent01",
+  role,
+  workdir,
+  state: "running",
+  exit_code: -1,
+  exit_state: "unproven",
+  started_at: new Date().toISOString(),
+}) + "\\n");
+setTimeout(() => {
+  const realId = crypto.randomBytes(8).toString("hex");
+  const realDir = path.join(cfg.state_dir, "runs", realId);
+  fs.mkdirSync(realDir, { recursive: true });
+  const snap = {
+    run_id: realId,
+    role,
+    backend: "pi",
+    workdir,
+    state: "completed",
+    exit_code: 0,
+    exit_state: "proven",
+    stopped: false,
+    changed_paths: [],
+    diff_stat: "",
+    turns: 1,
+    last_tool: "read",
+    usage: { input: 1, output: 1, cache_read: 0, cache_write: 0, total_tokens: 2 },
+    sandbox: { enabled: true, confinement: "bwrap", readonly: true, allow_network: false },
+    hooks: { pre_start: "ok", post_exit: "ok", teardown_held: false },
+    final_reply: "real:" + prompt,
+    reply_truncated: false,
+    started_at: new Date().toISOString(),
+    finished_at: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(realDir, "meta.json"), JSON.stringify(snap) + "\\n");
+  process.stdout.write(JSON.stringify(snap) + "\\n");
+}, 140);
+`,
+    { mode: 0o755 },
+  );
+
+  subagentGuard(h3.pi, {
+    binaryPath: delayBin,
+    configPath: fx.configPath,
+    startupCheckMs: 0,
+    tickIntervalMs: 15,
+    coalesceMs: 30,
+  });
+  await h3.emit("session_start");
+  await h3.callTool("subagent_enable", {});
+  const solo = await h3.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirB,
+    prompt: "solo-check",
+  });
+  // Poll long enough for decoy meta.json to exist while real run is still running.
+  await waitFor(() => fs.existsSync(path.join(decoyDir, "meta.json")), 1000);
+  await sleep(40);
+  const midStatus = await h3.callTool("agent_status", { run_id: solo.details.run_id });
+  assert.notEqual(midStatus.details.run_id, decoyId, "spawn must never bind meta carrying parent_run_id");
+
+  await waitFor(async () => {
+    const st = await h3.callTool("agent_status", { run_id: solo.details.run_id });
+    return st.details.supervisor_evidence.state === "completed";
+  }, 3000);
+  const finalSolo = await h3.callTool("agent_status", { run_id: solo.details.run_id });
+  assert.notEqual(finalSolo.details.run_id, decoyId);
+  assert.equal(finalSolo.details.worker_output.final_reply, "real:solo-check");
+  await h3.emit("session_shutdown");
 });

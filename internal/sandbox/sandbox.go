@@ -154,6 +154,46 @@ func (p *Planner) checkSafeDirectory(path string) error {
 	return nil
 }
 
+// ValidateWorkdir enforces the sandbox workdir safety bounds (root/system/home,
+// protected-path overlap, and allowed_workdir_roots) without requiring bwrap.
+func (p *Planner) ValidateWorkdir(workdir, stateDir, stageDir, childDir string, allowedRoots []string) (string, error) {
+	canonWork, _, err := p.validateWorkdirAndProtected(workdir, stateDir, stageDir, childDir, allowedRoots)
+	return canonWork, err
+}
+
+func (p *Planner) validateWorkdirAndProtected(workdir, stateDir, stageDir, childDir string, allowedRoots []string) (string, []string, error) {
+	canonWork, err := p.resolveWorkdir(workdir)
+	if err != nil {
+		return "", nil, err
+	}
+	canonState, err := p.canonicalizeMaybeMissing(stateDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: state dir: %v", ErrInvalidWorkdir, err)
+	}
+	canonStage, err := p.canonicalizeMaybeMissing(stageDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: stage dir: %v", ErrInvalidWorkdir, err)
+	}
+	canonChild, err := p.canonicalizeMaybeMissing(childDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: child dir: %v", ErrInvalidWorkdir, err)
+	}
+
+	if err := p.checkSafeDirectory(canonWork); err != nil {
+		return "", nil, fmt.Errorf("%w: %v", ErrInvalidWorkdir, err)
+	}
+	protected := []string{canonState, canonStage, canonChild}
+	for _, prot := range protected {
+		if prot != "" && pathsOverlap(canonWork, prot) {
+			return "", nil, fmt.Errorf("%w: workdir %q overlaps protected path %q", ErrInvalidWorkdir, canonWork, prot)
+		}
+	}
+	if err := p.checkAllowedWorkdirRoots(canonWork, allowedRoots); err != nil {
+		return "", nil, err
+	}
+	return canonWork, protected, nil
+}
+
 // Plan validates prerequisites and returns a fail-closed Bubblewrap argv.
 func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 	if p.targetOS() != "linux" {
@@ -174,36 +214,14 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 		return Plan{}, err
 	}
 
-	canonWork, err := p.resolveWorkdir(req.Workdir)
+	canonWork, protected, err := p.validateWorkdirAndProtected(
+		req.Workdir, req.StateDir, req.StageDir, req.ChildDir, req.Sandbox.AllowedWorkdirRoots,
+	)
 	if err != nil {
 		return Plan{}, err
 	}
-	canonState, err := p.canonicalizeMaybeMissing(req.StateDir)
-	if err != nil {
-		return Plan{}, fmt.Errorf("%w: state dir: %v", ErrInvalidWorkdir, err)
-	}
-	canonStage, err := p.canonicalizeMaybeMissing(req.StageDir)
-	if err != nil {
-		return Plan{}, fmt.Errorf("%w: stage dir: %v", ErrInvalidWorkdir, err)
-	}
-	canonChild, err := p.canonicalizeMaybeMissing(req.ChildDir)
-	if err != nil {
-		return Plan{}, fmt.Errorf("%w: child dir: %v", ErrInvalidWorkdir, err)
-	}
-
-	// Enforce workdir safety bounds for ALL roles (readonly and writable).
-	if err := p.checkSafeDirectory(canonWork); err != nil {
-		return Plan{}, fmt.Errorf("%w: %v", ErrInvalidWorkdir, err)
-	}
-	protected := []string{canonState, canonStage, canonChild}
-	for _, prot := range protected {
-		if prot != "" && pathsOverlap(canonWork, prot) {
-			return Plan{}, fmt.Errorf("%w: workdir %q overlaps protected path %q", ErrInvalidWorkdir, canonWork, prot)
-		}
-	}
-	if err := p.checkAllowedWorkdirRoots(canonWork, req.Sandbox.AllowedWorkdirRoots); err != nil {
-		return Plan{}, err
-	}
+	canonStage := protected[1]
+	canonChild := protected[2]
 
 	gitPaths, err := resolveGitPaths(canonWork, protected, p)
 	if err != nil {

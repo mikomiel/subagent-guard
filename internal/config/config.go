@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -23,28 +25,45 @@ const (
 	DefaultMaxOutputBytes = 65536
 	DefaultGracePeriodMS  = 3000
 	DefaultMaxHeapMB      = 512
+	DefaultScoutMaxHeapMB = 64
+	DefaultScoutMaxTurns  = 16
 	DefaultTimeoutS       = 300
 	DefaultHookTimeoutS   = 30
 
-	minConcurrent  = 1
-	maxConcurrent  = 64
-	minAvailableMB = 64
-	minOutputBytes = 1024
-	maxOutputBytes = 16777216
-	minGraceMS     = 50
-	maxGraceMS     = 60000
-	minHeapMB      = 64
-	maxHeapMB      = 65536
-	minTimeoutS    = 1
-	maxTimeoutS    = 86400
-	minHookTimeout = 1
-	maxHookTimeout = 600
+	minConcurrent    = 1
+	maxConcurrent    = 64
+	minAvailableMB   = 64
+	minOutputBytes   = 1024
+	maxOutputBytes   = 16777216
+	minGraceMS       = 50
+	maxGraceMS       = 60000
+	minHeapMB        = 64
+	maxHeapMB        = 65536
+	minTimeoutS      = 1
+	maxTimeoutS      = 86400
+	minHookTimeout   = 1
+	maxHookTimeout   = 600
+	minScoutMaxTurns = 1
+	maxScoutMaxTurns = 64
 )
 
 var (
 	roleNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	toolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 	envNameRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+
+	defaultScoutTools = []string{"read", "grep", "find", "ls"}
+	validScoutTools   = map[string]bool{
+		"read": true,
+		"grep": true,
+		"find": true,
+		"ls":   true,
+	}
+	loopbackHosts = map[string]bool{
+		"127.0.0.1": true,
+		"localhost": true,
+		"::1":       true,
+	}
 
 	validEfforts = map[string]bool{
 		"":       true,
@@ -121,6 +140,10 @@ type RoleConfig struct {
 	Command      []string
 	Provider     string
 	Model        string
+	APIFamily    string
+	BaseURL      string
+	APIKeyEnv    string
+	MaxTurns     int
 	Effort       string
 	Readonly     bool
 	AllowNetwork *bool
@@ -181,6 +204,10 @@ type rawRole struct {
 	Command      jsontext.Value `json:"command"`
 	Provider     jsontext.Value `json:"provider"`
 	Model        jsontext.Value `json:"model"`
+	APIFamily    jsontext.Value `json:"api_family"`
+	BaseURL      jsontext.Value `json:"base_url"`
+	APIKeyEnv    jsontext.Value `json:"api_key_env"`
+	MaxTurns     jsontext.Value `json:"max_turns"`
 	Effort       jsontext.Value `json:"effort"`
 	Readonly     jsontext.Value `json:"readonly"`
 	AllowNetwork jsontext.Value `json:"allow_network"`
@@ -520,8 +547,8 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 	if err != nil {
 		return RoleConfig{}, err
 	}
-	if backend != "pi" && backend != "command" {
-		return RoleConfig{}, fmt.Errorf("role %q backend must be \"pi\" or \"command\"", name)
+	if backend != "pi" && backend != "command" && backend != "scout" {
+		return RoleConfig{}, fmt.Errorf("role %q backend must be \"pi\", \"command\", or \"scout\"", name)
 	}
 
 	command, err := decodeStringSliceOptional("roles."+name+".command", rr.Command)
@@ -545,6 +572,10 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		if len(command) > 0 {
 			return RoleConfig{}, fmt.Errorf("role %q command is forbidden for backend \"pi\"", name)
 		}
+	case "scout":
+		if len(command) > 0 {
+			return RoleConfig{}, fmt.Errorf("role %q command is forbidden for backend \"scout\"", name)
+		}
 	}
 
 	provider, err := decodeStringOptional("roles."+name+".provider", rr.Provider)
@@ -563,6 +594,19 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		return RoleConfig{}, fmt.Errorf("role %q model must not contain NUL bytes", name)
 	}
 
+	apiFamily, err := decodeStringOptional("roles."+name+".api_family", rr.APIFamily)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	baseURL, err := decodeStringOptional("roles."+name+".base_url", rr.BaseURL)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+	apiKeyEnv, err := decodeStringOptional("roles."+name+".api_key_env", rr.APIKeyEnv)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+
 	effort, err := decodeStringOptional("roles."+name+".effort", rr.Effort)
 	if err != nil {
 		return RoleConfig{}, err
@@ -571,9 +615,24 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		return RoleConfig{}, fmt.Errorf("role %q effort must be \"\", \"low\", \"medium\", or \"high\"", name)
 	}
 
-	readonly, err := decodeBoolOptional("roles."+name+".readonly", rr.Readonly)
-	if err != nil {
-		return RoleConfig{}, err
+	readonly := false
+	if backend == "scout" {
+		if len(bytes.TrimSpace(rr.Readonly)) == 0 {
+			readonly = true
+		} else {
+			readonly, err = decodeBoolOptional("roles."+name+".readonly", rr.Readonly)
+			if err != nil {
+				return RoleConfig{}, err
+			}
+			if !readonly {
+				return RoleConfig{}, fmt.Errorf("role %q readonly must be true for backend \"scout\"", name)
+			}
+		}
+	} else {
+		readonly, err = decodeBoolOptional("roles."+name+".readonly", rr.Readonly)
+		if err != nil {
+			return RoleConfig{}, err
+		}
 	}
 
 	allowNetwork, err := decodeBoolPtrOptional("roles."+name+".allow_network", rr.AllowNetwork)
@@ -596,7 +655,64 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		}
 	}
 
-	heap, err := decodeIntDefault("roles."+name+".max_heap_mb", rr.MaxHeapMB, DefaultMaxHeapMB, minHeapMB, maxHeapMB)
+	defaultHeap := DefaultMaxHeapMB
+	defaultTurns := 0
+	var maxTurns int
+	if backend == "scout" {
+		defaultHeap = DefaultScoutMaxHeapMB
+		defaultTurns = DefaultScoutMaxTurns
+		if apiFamily == "" {
+			switch provider {
+			case "openai":
+				apiFamily = "openai"
+			case "anthropic":
+				apiFamily = "anthropic"
+			default:
+				return RoleConfig{}, fmt.Errorf("role %q api_family is required for backend \"scout\"", name)
+			}
+		}
+		if apiFamily != "openai" && apiFamily != "anthropic" {
+			return RoleConfig{}, fmt.Errorf("role %q api_family must be \"openai\" or \"anthropic\"", name)
+		}
+		if strings.TrimSpace(model) == "" || strings.ContainsAny(model, "\x00\r\n") {
+			return RoleConfig{}, fmt.Errorf("role %q model is required for backend \"scout\" and must not contain CR/LF/NUL", name)
+		}
+		baseURL, err = validateScoutBaseURL("roles."+name+".base_url", baseURL)
+		if err != nil {
+			return RoleConfig{}, err
+		}
+		if apiKeyEnv != "" && !envNameRE.MatchString(apiKeyEnv) {
+			return RoleConfig{}, fmt.Errorf("role %q api_key_env contains invalid environment variable name %q", name, apiKeyEnv)
+		}
+		if len(tools) == 0 {
+			tools = slices.Clone(defaultScoutTools)
+		} else {
+			for _, tool := range tools {
+				if !validScoutTools[tool] {
+					return RoleConfig{}, fmt.Errorf("role %q tool %q is forbidden for backend \"scout\"", name, tool)
+				}
+			}
+		}
+		maxTurns, err = decodeIntDefault("roles."+name+".max_turns", rr.MaxTurns, defaultTurns, minScoutMaxTurns, maxScoutMaxTurns)
+		if err != nil {
+			return RoleConfig{}, err
+		}
+	} else {
+		if apiFamily != "" {
+			return RoleConfig{}, fmt.Errorf("role %q api_family is only valid for backend \"scout\"", name)
+		}
+		if baseURL != "" {
+			return RoleConfig{}, fmt.Errorf("role %q base_url is only valid for backend \"scout\"", name)
+		}
+		if apiKeyEnv != "" {
+			return RoleConfig{}, fmt.Errorf("role %q api_key_env is only valid for backend \"scout\"", name)
+		}
+		if len(bytes.TrimSpace(rr.MaxTurns)) > 0 {
+			return RoleConfig{}, fmt.Errorf("role %q max_turns is only valid for backend \"scout\"", name)
+		}
+	}
+
+	heap, err := decodeIntDefault("roles."+name+".max_heap_mb", rr.MaxHeapMB, defaultHeap, minHeapMB, maxHeapMB)
 	if err != nil {
 		return RoleConfig{}, err
 	}
@@ -610,6 +726,10 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		Command:      command,
 		Provider:     provider,
 		Model:        model,
+		APIFamily:    apiFamily,
+		BaseURL:      baseURL,
+		APIKeyEnv:    apiKeyEnv,
+		MaxTurns:     maxTurns,
 		Effort:       effort,
 		Readonly:     readonly,
 		AllowNetwork: allowNetwork,
@@ -618,6 +738,36 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		MaxHeapMB:    heap,
 		TimeoutS:     timeout,
 	}, nil
+}
+
+func validateScoutBaseURL(field, raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("%s is required for backend \"scout\"", field)
+	}
+	if strings.ContainsAny(raw, " \t\r\n\x00") {
+		return "", fmt.Errorf("%s must not contain whitespace or NUL bytes", field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%s must not contain embedded userinfo", field)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("%s must include a host", field)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !loopbackHosts[host] {
+			return "", fmt.Errorf("%s must use https for non-loopback host %q", field, host)
+		}
+	default:
+		return "", fmt.Errorf("%s scheme must be https (or http for loopback)", field)
+	}
+	return strings.TrimRight(raw, "/"), nil
 }
 
 func isJSONNull(trimmed []byte) bool {
