@@ -24,6 +24,7 @@ const (
 	DefaultGracePeriodMS  = 3000
 	DefaultMaxHeapMB      = 512
 	DefaultTimeoutS       = 300
+	DefaultHookTimeoutS   = 30
 
 	minConcurrent  = 1
 	maxConcurrent  = 64
@@ -36,11 +37,14 @@ const (
 	maxHeapMB      = 65536
 	minTimeoutS    = 1
 	maxTimeoutS    = 86400
+	minHookTimeout = 1
+	maxHookTimeout = 600
 )
 
 var (
 	roleNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	toolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+	envNameRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
 	validEfforts = map[string]bool{
 		"":       true,
@@ -50,7 +54,7 @@ var (
 	}
 )
 
-// Config defines supervisor limits and configured worker roles.
+// Config defines supervisor limits, confinement, hooks, and worker roles.
 type Config struct {
 	MaxConcurrent   int
 	MinAvailableMB  int
@@ -58,21 +62,42 @@ type Config struct {
 	GracePeriodMS   int
 	StateDir        string
 	CgroupMemoryMax bool
+	Sandbox         SandboxConfig
+	Hooks           HooksConfig
 	Roles           map[string]RoleConfig
+}
+
+// SandboxConfig defines fail-closed Bubblewrap confinement settings.
+type SandboxConfig struct {
+	Enabled       bool
+	BwrapPath     string
+	Fallback      string
+	AllowNetwork  bool
+	ReadOnlyBinds []string
+	EnvAllowlist  []string
+}
+
+// HooksConfig defines generic operator-configured lifecycle hooks.
+type HooksConfig struct {
+	PreStart string
+	PostExit string
+	TimeoutS int
 }
 
 // RoleConfig defines one operator-approved worker role.
 // Executables come strictly from configuration, never from caller prompts.
 type RoleConfig struct {
-	Backend   string
-	Command   []string
-	Provider  string
-	Model     string
-	Effort    string
-	Readonly  bool
-	Tools     []string
-	MaxHeapMB int
-	TimeoutS  int
+	Backend      string
+	Command      []string
+	Provider     string
+	Model        string
+	Effort       string
+	Readonly     bool
+	AllowNetwork *bool
+	EnvAllowlist []string
+	Tools        []string
+	MaxHeapMB    int
+	TimeoutS     int
 }
 
 // DefaultStateDir returns the per-user temporary state directory.
@@ -100,19 +125,38 @@ type rawConfig struct {
 	GracePeriodMS   jsontext.Value `json:"grace_period_ms"`
 	StateDir        jsontext.Value `json:"state_dir"`
 	CgroupMemoryMax jsontext.Value `json:"cgroup_memory_max"`
+	Sandbox         jsontext.Value `json:"sandbox"`
+	Hooks           jsontext.Value `json:"hooks"`
 	Roles           jsontext.Value `json:"roles"`
 }
 
+type rawSandbox struct {
+	Enabled       jsontext.Value `json:"enabled"`
+	BwrapPath     jsontext.Value `json:"bwrap_path"`
+	Fallback      jsontext.Value `json:"fallback"`
+	AllowNetwork  jsontext.Value `json:"allow_network"`
+	ReadOnlyBinds jsontext.Value `json:"read_only_binds"`
+	EnvAllowlist  jsontext.Value `json:"env_allowlist"`
+}
+
+type rawHooks struct {
+	PreStart jsontext.Value `json:"pre_start"`
+	PostExit jsontext.Value `json:"post_exit"`
+	TimeoutS jsontext.Value `json:"timeout_s"`
+}
+
 type rawRole struct {
-	Backend   jsontext.Value `json:"backend"`
-	Command   jsontext.Value `json:"command"`
-	Provider  jsontext.Value `json:"provider"`
-	Model     jsontext.Value `json:"model"`
-	Effort    jsontext.Value `json:"effort"`
-	Readonly  jsontext.Value `json:"readonly"`
-	Tools     jsontext.Value `json:"tools"`
-	MaxHeapMB jsontext.Value `json:"max_heap_mb"`
-	TimeoutS  jsontext.Value `json:"timeout_s"`
+	Backend      jsontext.Value `json:"backend"`
+	Command      jsontext.Value `json:"command"`
+	Provider     jsontext.Value `json:"provider"`
+	Model        jsontext.Value `json:"model"`
+	Effort       jsontext.Value `json:"effort"`
+	Readonly     jsontext.Value `json:"readonly"`
+	AllowNetwork jsontext.Value `json:"allow_network"`
+	EnvAllowlist jsontext.Value `json:"env_allowlist"`
+	Tools        jsontext.Value `json:"tools"`
+	MaxHeapMB    jsontext.Value `json:"max_heap_mb"`
+	TimeoutS     jsontext.Value `json:"timeout_s"`
 }
 
 // LoadFile reads and validates a JSON configuration file up to MaxConfigBytes.
@@ -188,6 +232,14 @@ func Parse(data []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	sandboxCfg, err := decodeSandbox(raw.Sandbox)
+	if err != nil {
+		return Config{}, err
+	}
+	hooksCfg, err := decodeHooks(raw.Hooks)
+	if err != nil {
+		return Config{}, err
+	}
 
 	roles, err := decodeRoles(raw.Roles)
 	if err != nil {
@@ -201,8 +253,174 @@ func Parse(data []byte) (Config, error) {
 		GracePeriodMS:   graceMS,
 		StateDir:        stateDir,
 		CgroupMemoryMax: cgroupMax,
+		Sandbox:         sandboxCfg,
+		Hooks:           hooksCfg,
 		Roles:           roles,
 	}, nil
+}
+
+func decodeSandbox(raw jsontext.Value) (SandboxConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return SandboxConfig{Enabled: false, Fallback: "fail"}, nil
+	}
+	if isJSONNull(trimmed) {
+		return SandboxConfig{}, errors.New("sandbox must not be null")
+	}
+	if trimmed[0] != '{' {
+		return SandboxConfig{}, errors.New("sandbox must be a JSON object")
+	}
+
+	var rs rawSandbox
+	if err := jsonv2.Unmarshal(trimmed, &rs, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return SandboxConfig{}, fmt.Errorf("decode sandbox: %w", err)
+	}
+
+	enabled := true
+	if len(bytes.TrimSpace(rs.Enabled)) > 0 {
+		var err error
+		enabled, err = decodeBoolOptional("sandbox.enabled", rs.Enabled)
+		if err != nil {
+			return SandboxConfig{}, err
+		}
+	}
+
+	bwrapPath, err := decodeStringOptional("sandbox.bwrap_path", rs.BwrapPath)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+	if bwrapPath != "" {
+		bwrapPath, err = validateAbsPath("sandbox.bwrap_path", bwrapPath, false)
+		if err != nil {
+			return SandboxConfig{}, err
+		}
+	}
+
+	fallback, err := decodeStringOptional("sandbox.fallback", rs.Fallback)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+	if fallback != "" && fallback != "fail" {
+		return SandboxConfig{}, errors.New(`sandbox.fallback must be "fail"`)
+	}
+	if fallback == "" {
+		fallback = "fail"
+	}
+
+	allowNet, err := decodeBoolOptional("sandbox.allow_network", rs.AllowNetwork)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+
+	roBinds, err := decodeStringSliceOptional("sandbox.read_only_binds", rs.ReadOnlyBinds)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+	for i, bind := range roBinds {
+		cleaned, verr := validateAbsPath(fmt.Sprintf("sandbox.read_only_binds[%d]", i), bind, true)
+		if verr != nil {
+			return SandboxConfig{}, verr
+		}
+		roBinds[i] = cleaned
+	}
+
+	envAllow, err := decodeEnvAllowlist("sandbox.env_allowlist", rs.EnvAllowlist)
+	if err != nil {
+		return SandboxConfig{}, err
+	}
+
+	return SandboxConfig{
+		Enabled:       enabled,
+		BwrapPath:     bwrapPath,
+		Fallback:      fallback,
+		AllowNetwork:  allowNet,
+		ReadOnlyBinds: roBinds,
+		EnvAllowlist:  envAllow,
+	}, nil
+}
+
+func decodeHooks(raw jsontext.Value) (HooksConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return HooksConfig{TimeoutS: DefaultHookTimeoutS}, nil
+	}
+	if isJSONNull(trimmed) {
+		return HooksConfig{}, errors.New("hooks must not be null")
+	}
+	if trimmed[0] != '{' {
+		return HooksConfig{}, errors.New("hooks must be a JSON object")
+	}
+
+	var rh rawHooks
+	if err := jsonv2.Unmarshal(trimmed, &rh, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return HooksConfig{}, fmt.Errorf("decode hooks: %w", err)
+	}
+
+	preStart, err := decodeHookPath("hooks.pre_start", rh.PreStart)
+	if err != nil {
+		return HooksConfig{}, err
+	}
+	postExit, err := decodeHookPath("hooks.post_exit", rh.PostExit)
+	if err != nil {
+		return HooksConfig{}, err
+	}
+	timeoutS, err := decodeIntDefault("hooks.timeout_s", rh.TimeoutS, DefaultHookTimeoutS, minHookTimeout, maxHookTimeout)
+	if err != nil {
+		return HooksConfig{}, err
+	}
+
+	return HooksConfig{
+		PreStart: preStart,
+		PostExit: postExit,
+		TimeoutS: timeoutS,
+	}, nil
+}
+
+func decodeHookPath(field string, raw jsontext.Value) (string, error) {
+	p, err := decodeStringOptional(field, raw)
+	if err != nil {
+		return "", err
+	}
+	if p == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("%s must not be whitespace only", field)
+	}
+	if strings.ContainsRune(p, '\x00') {
+		return "", fmt.Errorf("%s must not contain NUL bytes", field)
+	}
+	return filepath.Clean(p), nil
+}
+
+func validateAbsPath(field, p string, forbidRoot bool) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("%s must not be whitespace only", field)
+	}
+	if strings.ContainsRune(p, '\x00') {
+		return "", fmt.Errorf("%s must not contain NUL bytes", field)
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("%s must be an absolute path", field)
+	}
+	cleaned := filepath.Clean(p)
+	if forbidRoot && cleaned == "/" {
+		return "", fmt.Errorf("%s must not be \"/\"", field)
+	}
+	return cleaned, nil
+}
+
+func decodeEnvAllowlist(field string, raw jsontext.Value) ([]string, error) {
+	names, err := decodeStringSliceOptional(field, raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if !envNameRE.MatchString(name) {
+			return nil, fmt.Errorf("%s contains invalid environment variable name %q", field, name)
+		}
+	}
+	return names, nil
 }
 
 func decodeRoles(raw jsontext.Value) (map[string]RoleConfig, error) {
@@ -310,6 +528,16 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 		return RoleConfig{}, err
 	}
 
+	allowNetwork, err := decodeBoolPtrOptional("roles."+name+".allow_network", rr.AllowNetwork)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+
+	envAllowlist, err := decodeEnvAllowlist("roles."+name+".env_allowlist", rr.EnvAllowlist)
+	if err != nil {
+		return RoleConfig{}, err
+	}
+
 	tools, err := decodeStringSliceOptional("roles."+name+".tools", rr.Tools)
 	if err != nil {
 		return RoleConfig{}, err
@@ -330,15 +558,17 @@ func decodeRole(name string, raw jsontext.Value) (RoleConfig, error) {
 	}
 
 	return RoleConfig{
-		Backend:   backend,
-		Command:   command,
-		Provider:  provider,
-		Model:     model,
-		Effort:    effort,
-		Readonly:  readonly,
-		Tools:     tools,
-		MaxHeapMB: heap,
-		TimeoutS:  timeout,
+		Backend:      backend,
+		Command:      command,
+		Provider:     provider,
+		Model:        model,
+		Effort:       effort,
+		Readonly:     readonly,
+		AllowNetwork: allowNetwork,
+		EnvAllowlist: envAllowlist,
+		Tools:        tools,
+		MaxHeapMB:    heap,
+		TimeoutS:     timeout,
 	}, nil
 }
 
@@ -401,6 +631,21 @@ func decodeBoolOptional(field string, raw jsontext.Value) (bool, error) {
 		return false, fmt.Errorf("invalid %s: %w", field, err)
 	}
 	return v, nil
+}
+
+func decodeBoolPtrOptional(field string, raw jsontext.Value) (*bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if isJSONNull(trimmed) {
+		return nil, fmt.Errorf("%s must not be null", field)
+	}
+	var v bool
+	if err := jsonv2.Unmarshal(trimmed, &v); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", field, err)
+	}
+	return &v, nil
 }
 
 func decodeStringSliceOptional(field string, raw jsontext.Value) ([]string, error) {

@@ -10,7 +10,7 @@
 - A zero-dependency Pi package extension (`integrations/pi/`) for fenced background wakeups.
 - A stdio MCP server entrypoint alongside the supervisor CLI.
 
-> **Status:** The core worker runner (`internal/config`, `internal/memguard`, `internal/procgroup`, `internal/runner`) and CLI subcommands (`run`, `continue`, `status`, `version`, `--help`) are implemented, and `integrations/pi/` provides the package baseline and archive tooling. Bubblewrap confinement, single-writer workspace locking, lifecycle hooks, the stdio MCP server, and the full Pi extension are documented in [docs/architecture.md](docs/architecture.md) and tracked for subsequent changes.
+> **Status:** The core worker runner (`internal/config`, `internal/memguard`, `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement and single-writer locks (`internal/sandbox`), generic `pre_start`/`post_exit` hooks (`internal/hooks`), and CLI subcommands (`run`, `continue`, `status`, `version`, `--help`) are implemented. Live Bubblewrap tests stay skipped by default (`SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` opts in on an isolated Linux VM). The stdio MCP server and full Pi extension remain planned for subsequent changes.
 
 ## Install
 

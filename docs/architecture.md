@@ -6,10 +6,11 @@ filesystem confinement so constrained hosts can run delegated tasks without
 unbounded memory growth or orphaned process trees.
 
 > **Status:** The core worker runner (`internal/config`, `internal/memguard`,
-> `internal/procgroup`, `internal/runner`) and CLI subcommands (`run`,
-> `continue`, `status`, `version`) are implemented. Bubblewrap confinement,
-> single-writer workspace locking, lifecycle hooks, the stdio MCP server, and
-> the full Pi extension remain planned for subsequent pull requests.
+> `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement,
+> ephemeral role staging, single-writer exclusion locks (`internal/sandbox`),
+> generic lifecycle hooks (`internal/hooks`), and CLI subcommands (`run`,
+> `continue`, `status`, `version`) are implemented. The stdio MCP server and
+> full Pi extension remain planned for subsequent pull requests.
 
 ## Entrypoints
 
@@ -70,12 +71,15 @@ incrementally tracks `Turns`, `LastTool`, `Usage`, `Lines`, `Bytes`,
 
 ## Supervisor manager and Git observation (`internal/runner`)
 
-`runner.Manager` enforces `max_concurrent` slots, allocates `0700` per-run
-directories (`session.jsonl`, `output.ndjson`, bounded `stderr.log`, atomic
-`meta.json` at `0600`), builds an explicit minimal environment (`PATH`, `HOME`,
-`TMPDIR`, `LANG`, `NODE_OPTIONS`), and persists run state so `status` and
-`continue` work across separate CLI invocations with zero idle RAM between
-runs. `WrapCommand` provides the seam for confinement, locking, and hooks.
+`runner.Manager` enforces `max_concurrent` slots, acquires writer exclusion
+locks unconditionally for non-readonly roles, allocates `0700` per-run
+directories (`child/session.jsonl`, ephemeral `stage/role.json`,
+`output.ndjson`, bounded `stderr.log`, atomic `meta.json` at `0600`), builds an
+explicit minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `NODE_OPTIONS`),
+and persists run state so `status` and `continue` work across separate CLI
+invocations with zero idle RAM between runs. When `sandbox.enabled` is true,
+Bubblewrap wraps the worker command first and `cgroup_memory_max` wraps the
+outer command. `WrapCommand` remains available for custom outer wrapping.
 
 `runner.ObserveWorkspace` runs bounded read-only `git status --porcelain=v1 -z -uall`
 and `git diff --shortstat` commands before and after each run to record
@@ -85,14 +89,42 @@ supervisor-observed `changed_paths` without trusting worker self-reports.
 --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files
 --no-approve`) and inserts `--` before prompts starting with `-`.
 
-## Planned confinement, hooks, and Pi integration
+## Bubblewrap confinement, staging, and locks (`internal/sandbox`)
 
-- **Fail-closed Bubblewrap confinement and workspace locking**: Planned Linux
-  `bwrap` mount/environment allowlist and exclusive single-writer directory
-  locking attached through `Options.WrapCommand`.
-- **Generic lifecycle hooks**: Optional operator-configured `pre_start` and
-  `post_exit` hooks receiving JSON metadata on `stdin` (see
-  [examples/hooks/pre-start.sh](../examples/hooks/pre-start.sh)).
+- **Fail-closed Bubblewrap planner (`sandbox.go`, `gitpaths.go`)**: Requires
+  Linux and a resolvable `bwrap` binary (`fallback` accepts only `"fail"`).
+  Emits `--die-with-parent --new-session --unshare-all --cap-drop ALL
+  --clearenv`, enables `--share-net` only when effective `allow_network` is
+  true, pins `PATH`/`HOME`/`TMPDIR`/`PI_CODING_AGENT_DIR`/`NODE_OPTIONS`,
+  forwards only explicitly allowlisted env vars, handles merged-`/usr`
+  symlinks, mounts `stage/` read-only and `child/` read-write, overlays
+  `.git` (and linked-worktree `gitdir`/`commondir`) read-only for writable
+  roles, and rewrites Pi's `--session` path to `/run/subagent/run/session.jsonl`.
+  Live `bwrap` tests in `bwrap_integration_test.go` are strictly opt-in via
+  `SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` in an isolated Linux VM.
+- **Ephemeral role staging (`stage.go`)**: Writes only the resolved role
+  definition to `<runDir>/stage/role.json` (`0700`/`0600`) and deletes it
+  during teardown.
+- **Single-writer locking (`lock.go`, `lock_unix.go`, `lock_other.go`)**:
+  Tracks active canonical workspace paths in-memory and locks a `0600` SHA-256
+  lockfile with non-blocking `flock` on Unix (fail-closed on non-Unix).
+  Readonly roles take no lock. Unproven exits call `Hold()` to keep the writer
+  lock held until `Manager.Close()`.
+
+## Generic lifecycle hooks (`internal/hooks`)
+
+Optional operator-configured `pre_start` and `post_exit` executables run
+directly via `procgroup.Run` (no shell, empty `argv`, minimal `Env`, bounded
+16 KiB UTF-8-sanitized output, configurable `timeout_s` default 30s) with JSON
+event payloads on `stdin` (see
+[examples/hooks/pre-start.sh](../examples/hooks/pre-start.sh)). On proven exit,
+the writer lock releases and staged files are wiped before `post_exit` runs; a
+failing `post_exit` forces `state = "failed"` and `teardown_held = true`. On
+unproven exit, `post_exit` is skipped with `"held_unproven_exit"` and the
+writer lock remains held.
+
+## Planned Pi integration
+
 - **Pi integration (`integrations/pi/`)**: Zero-dependency ES module package
   (`subagent-guard-pi`) containing `extensions/index.js` and
   `skills/subagent-workflow/SKILL.md`, tested with `node --test` and packed

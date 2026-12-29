@@ -296,6 +296,66 @@ func TestParseRejections(t *testing.T) {
 			raw:  `{"state_dir":"   ","roles":{"a":{"backend":"pi"}}}`,
 			want: "whitespace",
 		},
+		{
+			name: "null sandbox",
+			raw:  `{"sandbox":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "sandbox must not be null",
+		},
+		{
+			name: "sandbox fallback allow rejected",
+			raw:  `{"sandbox":{"fallback":"allow"},"roles":{"a":{"backend":"pi"}}}`,
+			want: `sandbox.fallback must be "fail"`,
+		},
+		{
+			name: "sandbox bwrap_path relative rejected",
+			raw:  `{"sandbox":{"bwrap_path":"bin/bwrap"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "sandbox read_only_binds relative rejected",
+			raw:  `{"sandbox":{"read_only_binds":["etc/ssl"]},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "sandbox read_only_binds root rejected",
+			raw:  `{"sandbox":{"read_only_binds":["/"]},"roles":{"a":{"backend":"pi"}}}`,
+			want: `must not be "/"`,
+		},
+		{
+			name: "sandbox invalid env_allowlist name",
+			raw:  `{"sandbox":{"env_allowlist":["1BAD"]},"roles":{"a":{"backend":"pi"}}}`,
+			want: "invalid environment variable name",
+		},
+		{
+			name: "role invalid env_allowlist name",
+			raw:  `{"roles":{"a":{"backend":"pi","env_allowlist":["BAD=VAL"]}}}`,
+			want: "invalid environment variable name",
+		},
+		{
+			name: "role null allow_network",
+			raw:  `{"roles":{"a":{"backend":"pi","allow_network":null}}}`,
+			want: "allow_network must not be null",
+		},
+		{
+			name: "null hooks",
+			raw:  `{"hooks":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "hooks must not be null",
+		},
+		{
+			name: "negative hooks timeout_s",
+			raw:  `{"hooks":{"timeout_s":-1},"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "hooks timeout_s above max",
+			raw:  `{"hooks":{"timeout_s":601},"roles":{"a":{"backend":"pi"}}}`,
+			want: "<= 600",
+		},
+		{
+			name: "hooks pre_start whitespace only",
+			raw:  `{"hooks":{"pre_start":"   "},"roles":{"a":{"backend":"pi"}}}`,
+			want: "whitespace",
+		},
 	}
 
 	for _, tc := range tests {
@@ -330,6 +390,37 @@ func TestParseAndLoadFileOversized(t *testing.T) {
 	}
 }
 
+func TestParseSandboxDefaults(t *testing.T) {
+	t.Parallel()
+
+	omitted, err := Parse([]byte(`{"roles":{"a":{"backend":"pi"}}}`))
+	if err != nil {
+		t.Fatalf("omitted sandbox error = %v", err)
+	}
+	if omitted.Sandbox.Enabled || omitted.Sandbox.Fallback != "fail" || omitted.Hooks.TimeoutS != DefaultHookTimeoutS {
+		t.Fatalf("unexpected omitted defaults: sandbox=%+v hooks=%+v", omitted.Sandbox, omitted.Hooks)
+	}
+
+	present, err := Parse([]byte(`{"sandbox":{},"roles":{"a":{"backend":"pi","allow_network":true,"env_allowlist":["EXAMPLE_KEY"]}}}`))
+	if err != nil {
+		t.Fatalf("present sandbox error = %v", err)
+	}
+	if !present.Sandbox.Enabled || present.Sandbox.Fallback != "fail" || present.Sandbox.AllowNetwork {
+		t.Fatalf("unexpected present sandbox defaults: %+v", present.Sandbox)
+	}
+	if present.Roles["a"].AllowNetwork == nil || !*present.Roles["a"].AllowNetwork {
+		t.Fatalf("expected role allow_network=true override, got %+v", present.Roles["a"].AllowNetwork)
+	}
+
+	disabled, err := Parse([]byte(`{"sandbox":{"enabled":false},"roles":{"a":{"backend":"pi"}}}`))
+	if err != nil {
+		t.Fatalf("disabled sandbox error = %v", err)
+	}
+	if disabled.Sandbox.Enabled {
+		t.Fatalf("expected disabled sandbox, got %+v", disabled.Sandbox)
+	}
+}
+
 func TestLoadExampleConfig(t *testing.T) {
 	t.Parallel()
 
@@ -339,6 +430,12 @@ func TestLoadExampleConfig(t *testing.T) {
 	}
 	if cfg.MaxConcurrent != 3 || cfg.MinAvailableMB != 1024 || cfg.MaxOutputBytes != 65536 {
 		t.Fatalf("unexpected example limits: %+v", cfg)
+	}
+	if !cfg.Sandbox.Enabled || cfg.Sandbox.Fallback != "fail" || cfg.Sandbox.AllowNetwork {
+		t.Fatalf("unexpected example sandbox config: %+v", cfg.Sandbox)
+	}
+	if cfg.Hooks.TimeoutS != 30 {
+		t.Fatalf("unexpected example hooks timeout: %+v", cfg.Hooks)
 	}
 	scout, ok := cfg.Roles["scout"]
 	if !ok || !scout.Readonly || scout.Backend != "pi" {

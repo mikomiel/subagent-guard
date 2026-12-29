@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,8 +21,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/mikomiel/subagent-guard/internal/config"
+	"github.com/mikomiel/subagent-guard/internal/hooks"
 	"github.com/mikomiel/subagent-guard/internal/memguard"
 	"github.com/mikomiel/subagent-guard/internal/procgroup"
+	"github.com/mikomiel/subagent-guard/internal/sandbox"
 )
 
 func enoughMem() ([]byte, error) {
@@ -754,6 +758,260 @@ func TestManagerStopStaleDiskRunAndWrapCleanupOnError(t *testing.T) {
 	}
 	if _, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "worker", Workdir: t.TempDir()}); err == nil || !cleaned {
 		t.Fatalf("Spawn with failing WrapCommand: err=%v cleaned=%t", err, cleaned)
+	}
+}
+
+type fakeFSInfo struct {
+	name string
+	mode fs.FileMode
+}
+
+func (f fakeFSInfo) Name() string       { return f.name }
+func (f fakeFSInfo) Size() int64        { return 0 }
+func (f fakeFSInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeFSInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFSInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeFSInfo) Sys() any           { return nil }
+
+func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	// 1. Sandbox enabled + cgroup_memory_max: systemd-run must wrap bwrap on the outside.
+	fakePlanner := &sandbox.Planner{
+		TargetOS: "linux",
+		LookPath: func(name string) (string, error) {
+			if name == "bwrap" {
+				return "/usr/bin/bwrap", nil
+			}
+			return "", errors.New("missing")
+		},
+		Stat: func(path string) (os.FileInfo, error) {
+			if path == "/usr" {
+				return fakeFSInfo{name: "usr", mode: fs.ModeDir | 0o755}, nil
+			}
+			if strings.HasPrefix(path, "/etc/") || path == "/usr/local" {
+				return nil, os.ErrNotExist
+			}
+			return os.Stat(path)
+		},
+		Lstat: func(path string) (os.FileInfo, error) {
+			if path == "/bin" || path == "/sbin" || path == "/lib" || path == "/lib64" {
+				return nil, os.ErrNotExist
+			}
+			return os.Lstat(path)
+		},
+	}
+
+	var capturedArgv []string
+	var stageDirSeen string
+	cfg := config.Config{
+		MaxConcurrent:   2,
+		MinAvailableMB:  64,
+		MaxOutputBytes:  4096,
+		GracePeriodMS:   500,
+		StateDir:        t.TempDir(),
+		CgroupMemoryMax: true,
+		Sandbox:         config.SandboxConfig{Enabled: true, Fallback: "fail", AllowNetwork: false},
+		Roles: map[string]config.RoleConfig{
+			"writer": {Backend: "command", Command: []string{"/bin/true"}, Readonly: false, MaxHeapMB: 256, TimeoutS: 10},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config:         cfg,
+		Guard:          &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		SandboxPlanner: fakePlanner,
+		WrapCommand: func(_ context.Context, spec LaunchSpec) (LaunchSpec, func() error, error) {
+			capturedArgv = slices.Clone(spec.Argv)
+			stageDirSeen = filepath.Join(spec.RunDir, "stage")
+			// Replace outer argv so unit test never runs real bwrap or systemd-run.
+			spec.Argv = []string{"/bin/sh", "-c", "true"}
+			return spec, nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "writer", Workdir: t.TempDir()})
+	if err != nil || snap.State != StateCompleted {
+		t.Fatalf("RunSync error=%v snap=%+v", err, snap)
+	}
+	if len(capturedArgv) == 0 || capturedArgv[0] != "systemd-run" || !slices.Contains(capturedArgv, "/usr/bin/bwrap") {
+		t.Fatalf("expected systemd-run wrapping /usr/bin/bwrap, got %v", capturedArgv)
+	}
+	if !snap.Sandbox.Enabled || snap.Sandbox.Confinement != "bwrap" || snap.Sandbox.AllowNetwork {
+		t.Fatalf("unexpected Sandbox diag: %+v", snap.Sandbox)
+	}
+	if _, err := os.Stat(stageDirSeen); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stage dir not cleaned after exit: %v", err)
+	}
+
+	// 2. Writer exclusion enforced even when sandbox.enabled == false.
+	workDir := t.TempDir()
+	mgrNoSB, err := NewManager(Options{
+		Config: config.Config{
+			MaxConcurrent:  3,
+			MinAvailableMB: 64,
+			MaxOutputBytes: 4096,
+			GracePeriodMS:  500,
+			StateDir:       t.TempDir(),
+			Roles: map[string]config.RoleConfig{
+				"writer": {Backend: "command", Command: []string{"/bin/sh", "-c", "sleep 2"}, Readonly: false, MaxHeapMB: 128, TimeoutS: 10},
+				"scout":  {Backend: "command", Command: []string{"/bin/sh", "-c", "true"}, Readonly: true, MaxHeapMB: 128, TimeoutS: 10},
+			},
+		},
+		Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgrNoSB.Close() })
+
+	w1, err := mgrNoSB.Spawn(context.Background(), SpawnRequest{Role: "writer", Workdir: workDir})
+	if err != nil {
+		t.Fatalf("first writer Spawn error = %v", err)
+	}
+	if _, err := mgrNoSB.Spawn(context.Background(), SpawnRequest{Role: "writer", Workdir: workDir}); !errors.Is(err, sandbox.ErrWriterLockHeld) {
+		t.Fatalf("second writer Spawn error = %v, want ErrWriterLockHeld", err)
+	}
+	if scout, err := mgrNoSB.RunSync(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir}); err != nil || scout.State != StateCompleted {
+		t.Fatalf("concurrent scout failed: err=%v snap=%+v", err, scout)
+	}
+	if _, err := mgrNoSB.Stop(w1.RunID); err != nil {
+		t.Fatalf("Stop(w1) error = %v", err)
+	}
+}
+
+func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	workDir := t.TempDir()
+	hookDir := t.TempDir()
+	denyHook := filepath.Join(hookDir, "deny.sh")
+	postOK := filepath.Join(hookDir, "post-ok.sh")
+	postFail := filepath.Join(hookDir, "post-fail.sh")
+	postDump := filepath.Join(hookDir, "post.json")
+	if err := os.WriteFile(denyHook, []byte("#!/bin/sh\necho blocked >&2\nexit 23\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(postOK, []byte("#!/bin/sh\ncat > \""+postDump+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(postFail, []byte("#!/bin/sh\necho bad-post >&2\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// pre_start deny prevents launch and cleans up run dir + lock.
+	denyState := t.TempDir()
+	denyMgr, err := NewManager(Options{
+		Config: config.Config{
+			MaxConcurrent:  1,
+			MinAvailableMB: 64,
+			MaxOutputBytes: 1024,
+			GracePeriodMS:  500,
+			StateDir:       denyState,
+			Hooks:          config.HooksConfig{PreStart: denyHook, TimeoutS: 5},
+			Roles: map[string]config.RoleConfig{
+				"w": {Backend: "command", Command: []string{"/bin/sh", "-c", "touch should-not-exist"}, Readonly: false, MaxHeapMB: 64, TimeoutS: 10},
+			},
+		},
+		Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = denyMgr.Close() })
+	if _, err := denyMgr.Spawn(context.Background(), SpawnRequest{Role: "w", Workdir: workDir}); !errors.Is(err, hooks.ErrHookFailed) {
+		t.Fatalf("expected ErrHookFailed on pre_start deny, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "should-not-exist")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("worker ran despite pre_start denial")
+	}
+	if runs, _ := denyMgr.List(); len(runs) != 0 {
+		t.Fatalf("expected 0 persisted runs after pre_start deny, got %+v", runs)
+	}
+
+	// post_exit failure forces StateFailed and TeardownHeld.
+	failMgr, err := NewManager(Options{
+		Config: config.Config{
+			MaxConcurrent:  1,
+			MinAvailableMB: 64,
+			MaxOutputBytes: 1024,
+			GracePeriodMS:  500,
+			StateDir:       t.TempDir(),
+			Hooks:          config.HooksConfig{PostExit: postFail, TimeoutS: 5},
+			Roles: map[string]config.RoleConfig{
+				"w": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+			},
+		},
+		Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = failMgr.Close() })
+	fsnap, ferr := failMgr.RunSync(context.Background(), SpawnRequest{Role: "w", Workdir: workDir})
+	if !errors.Is(ferr, hooks.ErrHookFailed) || fsnap.State != StateFailed || !fsnap.Hooks.TeardownHeld || fsnap.Hooks.PostExit != hooks.StatusFailed {
+		t.Fatalf("unexpected post_exit fail result: err=%v snap=%+v", ferr, fsnap)
+	}
+
+	// ExitUnproven holds writer lock and skips post_exit with held_unproven_exit.
+	if runtime.GOOS != "linux" {
+		return
+	}
+	pidFile := filepath.Join(t.TempDir(), "escaped.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	holdWork := t.TempDir()
+	holdMgr, err := NewManager(Options{
+		Config: config.Config{
+			MaxConcurrent:  2,
+			MinAvailableMB: 64,
+			MaxOutputBytes: 1024,
+			GracePeriodMS:  200,
+			StateDir:       t.TempDir(),
+			Hooks:          config.HooksConfig{PostExit: postOK, TimeoutS: 5},
+			Roles: map[string]config.RoleConfig{
+				"esc": {
+					Backend: "command",
+					Command: []string{
+						"/bin/sh", "-c",
+						fmt.Sprintf(`setsid sh -c 'echo $$ >"%s.new"; mv "%s.new" "%s"; exec sleep 60' & while [ ! -e "%s" ]; do sleep 0.01; done; echo ok`, pidFile, pidFile, pidFile, pidFile),
+					},
+					Readonly:  false,
+					MaxHeapMB: 64,
+					TimeoutS:  10,
+				},
+			},
+		},
+		Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holdMgr.Close() }()
+
+	usnap, _ := holdMgr.RunSync(context.Background(), SpawnRequest{Role: "esc", Workdir: holdWork})
+	if usnap.ExitState != procgroup.ExitUnproven || !usnap.Hooks.TeardownHeld || usnap.Hooks.PostExit != hooks.StatusHeldUnprov {
+		t.Fatalf("expected held unproven exit, got %+v", usnap)
+	}
+	if _, err := os.Stat(postDump); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("post_exit hook ran despite unproven exit")
+	}
+	if _, err := holdMgr.Spawn(context.Background(), SpawnRequest{Role: "esc", Workdir: holdWork}); !errors.Is(err, sandbox.ErrWriterLockHeld) {
+		t.Fatalf("expected writer lock still held after unproven exit, got %v", err)
 	}
 }
 
