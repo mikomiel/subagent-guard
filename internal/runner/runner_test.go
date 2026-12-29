@@ -1680,6 +1680,326 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 	}
 }
 
+func TestManagerTimeoutStateClassification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	newPostExitHook := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		dumpPath := filepath.Join(dir, "post-exit.json")
+		hookPath := filepath.Join(dir, "post-exit.sh")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\ncat > \""+dumpPath+"\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return hookPath, dumpPath
+	}
+
+	readPostExitEvent := func(t *testing.T, dumpPath string) hooks.PostExitEvent {
+		t.Helper()
+		data, err := os.ReadFile(dumpPath)
+		if err != nil {
+			t.Fatalf("read post_exit payload: %v", err)
+		}
+		var ev hooks.PostExitEvent
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("decode post_exit payload %q: %v", string(data), err)
+		}
+		return ev
+	}
+
+	t.Run("command_timeout", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"sleeper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "sleep 5"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  1,
+					},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "sleeper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("RunSync error = %v", err)
+		}
+		if snap.State != StateFailed || snap.Stopped || snap.ExitState != procgroup.ExitProven {
+			t.Fatalf("command timeout snapshot = state=%q stopped=%t exit_state=%q exit_code=%d error=%q; want failed/false/proven",
+				snap.State, snap.Stopped, snap.ExitState, snap.ExitCode, snap.Error)
+		}
+		if !strings.Contains(snap.Error, "timed out after 1s") || !strings.Contains(snap.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("command timeout error = %q, want timeout + deadline exceeded", snap.Error)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateFailed || ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("command timeout post_exit event = state=%q stopped=%t exit_state=%q; want failed/false/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("command_timeout_traps_term_exits_zero", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"trapper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "trap 'exit 0' TERM; sleep 5 & wait"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  1,
+					},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "trapper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("RunSync error = %v", err)
+		}
+		if snap.ExitCode != 0 {
+			t.Fatalf("expected trapped TERM child to exit 0, got exit_code=%d state=%q stopped=%t error=%q",
+				snap.ExitCode, snap.State, snap.Stopped, snap.Error)
+		}
+		if snap.State != StateFailed || snap.Stopped || snap.ExitState != procgroup.ExitProven {
+			t.Fatalf("trapped timeout snapshot = state=%q stopped=%t exit_state=%q exit_code=%d error=%q; want failed/false/proven",
+				snap.State, snap.Stopped, snap.ExitState, snap.ExitCode, snap.Error)
+		}
+		if !strings.Contains(snap.Error, "timed out after 1s") || !strings.Contains(snap.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("trapped timeout error = %q, want timeout + deadline exceeded", snap.Error)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateFailed || ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("trapped timeout post_exit event = state=%q stopped=%t exit_state=%q; want failed/false/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("scout_timeout", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		entered := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Sandbox:        config.SandboxConfig{Enabled: true, AllowNetwork: true},
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"scout": {
+						Backend:   "scout",
+						APIFamily: "openai",
+						BaseURL:   srv.URL + "/v1",
+						Model:     "test-model",
+						APIKeyEnv: "TEST_SCOUT_API_KEY",
+						Readonly:  true,
+						Tools:     []string{"read"},
+						MaxHeapMB: 64,
+						MaxTurns:  4,
+						TimeoutS:  1,
+					},
+				},
+			},
+			Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "scout", Workdir: t.TempDir(), Prompt: "block-until-timeout"})
+		if err != nil {
+			t.Fatalf("RunSync error = %v", err)
+		}
+		select {
+		case <-entered:
+		default:
+			t.Fatal("scout timeout request never reached loopback server")
+		}
+		if snap.State != StateFailed || snap.Stopped || snap.ExitState != procgroup.ExitProven {
+			t.Fatalf("scout timeout snapshot = state=%q stopped=%t exit_state=%q exit_code=%d error=%q; want failed/false/proven",
+				snap.State, snap.Stopped, snap.ExitState, snap.ExitCode, snap.Error)
+		}
+		if !strings.Contains(snap.Error, "timed out after 1s") || !strings.Contains(snap.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("scout timeout error = %q (state=%q stopped=%t exit_state=%q), want timeout + deadline exceeded",
+				snap.Error, snap.State, snap.Stopped, snap.ExitState)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateFailed || ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("scout timeout post_exit event = state=%q stopped=%t exit_state=%q; want failed/false/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("command_explicit_stop", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"sleeper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "sleep 10"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  15,
+					},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		run, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "sleeper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopped, err := mgr.Stop(run.RunID)
+		if err != nil || stopped.State != StateStopped || !stopped.Stopped || stopped.ExitState != procgroup.ExitProven {
+			t.Fatalf("Stop() = %+v err=%v", stopped, err)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateStopped || !ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("explicit stop post_exit event = state=%q stopped=%t exit_state=%q; want stopped/true/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("close_stops_command_and_scout", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  2,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Roles: map[string]config.RoleConfig{
+					"sleeper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "sleep 10"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  15,
+					},
+					"scout": {
+						Backend:   "scout",
+						APIFamily: "openai",
+						BaseURL:   srv.URL + "/v1",
+						Model:     "test-model",
+						APIKeyEnv: "TEST_SCOUT_API_KEY",
+						Readonly:  true,
+						Tools:     []string{"read"},
+						MaxHeapMB: 64,
+						MaxTurns:  4,
+						TimeoutS:  15,
+					},
+				},
+			},
+			Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmdRun, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "sleeper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scoutRun, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: t.TempDir(), Prompt: "block-until-close"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("scout close request never reached loopback server")
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		for _, tc := range []struct {
+			name  string
+			runID string
+		}{
+			{name: "command", runID: cmdRun.RunID},
+			{name: "scout", runID: scoutRun.RunID},
+		} {
+			got, err := mgr.Status(tc.runID)
+			if err != nil || got.State != StateStopped || !got.Stopped || got.ExitState != procgroup.ExitProven {
+				t.Fatalf("Close() %s status = state=%q stopped=%t exit_state=%q err=%v; want stopped/true/proven",
+					tc.name, got.State, got.Stopped, got.ExitState, err)
+			}
+		}
+	})
+}
+
 func FuzzStreamReducer(f *testing.F) {
 	f.Add([]byte(`{"type":"message_end","message":{"role":"assistant","content":"hi"}}` + "\n"))
 	f.Add([]byte(`{"type":"tool_execution_start","tool":"grep"}` + "\n"))

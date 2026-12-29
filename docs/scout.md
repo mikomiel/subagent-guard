@@ -139,9 +139,13 @@ Because `scout` runs in-process without Bubblewrap, `systemd-run`, or
   `sandbox: {"enabled": true, "confinement": "os.Root", "readonly": true, "allow_network": true}`.
 - **Cancellation and accounting**: `Stop` and `Close` cancel the run context
   and record `state: "stopped"`, `stopped: true`, `exit_state: "proven"`.
-  Exhausting `max_turns` returns `ErrMaxTurnsExceeded` (`state: "failed"`,
-  `exit_state: "proven"`). `pre_start` and `post_exit` hooks still execute with
-  `"backend": "scout"` and `"readonly": true`.
+  When `timeout_s` expires first, the run settles as `state: "failed"`,
+  `stopped: false`, `exit_state: "proven"` with a timeout error wrapping
+  `context.DeadlineExceeded` (`state: "stopped"` / `stopped: true` is
+  reserved for explicit `Stop`/`Close` cancellation across `command`, `pi`,
+  and `scout`). Exhausting `max_turns` returns `ErrMaxTurnsExceeded`
+  (`state: "failed"`, `exit_state: "proven"`). `pre_start` and `post_exit`
+  hooks still execute with `"backend": "scout"` and `"readonly": true`.
 
 ## Benchmark
 
