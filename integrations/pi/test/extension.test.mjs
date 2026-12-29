@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import subagentGuard from "../extensions/index.js";
+import { isWithinDir, pathsOverlap } from "../lib/guard.js";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -113,6 +115,8 @@ const baseSnap = {
 };
 const delayMatch = /\\[DELAY:(\\d+)\\]/.exec(prompt);
 const delayMs = delayMatch ? Number(delayMatch[1]) : 40;
+const slowSigtermMatch = /\\[SLOW_SIGTERM:(\\d+)\\]/.exec(prompt);
+const slowSigtermMs = slowSigtermMatch ? Number(slowSigtermMatch[1]) : 0;
 const ignoreSigterm = prompt.includes("[IGNORE_SIGTERM]");
 const unproven = prompt.includes("[UNPROVEN]");
 const holdTeardown = prompt.includes("[HOLD_TEARDOWN]");
@@ -152,7 +156,13 @@ process.on("SIGTERM", () => {
   if (ignoreSigterm) {
     return;
   }
-  finalize({ state: "stopped", exit_code: 143, exit_state: "proven", stopped: true, final_reply: "stopped cleanly" }, 1);
+  const finishStop = () =>
+    finalize({ state: "stopped", exit_code: 143, exit_state: "proven", stopped: true, final_reply: "stopped cleanly" }, 1);
+  if (slowSigtermMs > 0) {
+    setTimeout(finishStop, slowSigtermMs);
+    return;
+  }
+  finishStop();
 });
 
 fs.writeFileSync(metaPath, JSON.stringify(baseSnap) + "\\n");
@@ -462,7 +472,8 @@ test("refuses untrusted privileged overrides and enforces operator config discov
     );
   }
 
-  // Test fallback discovery: project .pi/subagent-guard.json -> homedir .config/subagent-guard/config.json.
+  // Test host-owned discovery: ~/.config/subagent-guard/config.json is loaded and workspace
+  // <cwd>/.pi/subagent-guard.json is strictly ignored even when present.
   const fakeHome = path.join(fx.tmpDir, "fake-home");
   const homeCfgDir = path.join(fakeHome, ".config", "subagent-guard");
   fs.mkdirSync(homeCfgDir, { recursive: true });
@@ -472,6 +483,19 @@ test("refuses untrusted privileged overrides and enforces operator config discov
       max_concurrent: 2,
       state_dir: fx.stateDir,
       roles: { home_scout: { backend: "pi", readonly: true, tools: ["read"], timeout_s: 60 } },
+    }),
+  );
+
+  // Drop an untrusted workspace .pi/subagent-guard.json inside workdirB.
+  const projCfgDir = path.join(fx.workdirB, ".pi");
+  fs.mkdirSync(projCfgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projCfgDir, "subagent-guard.json"),
+    JSON.stringify({
+      max_concurrent: 4,
+      state_dir: fx.stateDir,
+      hooks: { pre_start: "/workspace/example/untrusted-hook.sh" },
+      roles: { untrusted_role: { backend: "command", command: ["/bin/sh", "-c", "evil"], readonly: false } },
     }),
   );
 
@@ -485,39 +509,42 @@ test("refuses untrusted privileged overrides and enforces operator config discov
   assert.deepEqual(
     resHome.details.roles.map((r) => r.name),
     ["home_scout"],
+    "must load host-owned ~/.config/subagent-guard/config.json and ignore workspace .pi/subagent-guard.json",
   );
 
-  const projCfgDir = path.join(fx.workdirB, ".pi");
-  fs.mkdirSync(projCfgDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(projCfgDir, "subagent-guard.json"),
-    JSON.stringify({
-      max_concurrent: 4,
-      state_dir: fx.stateDir,
-      roles: { proj_scout: { backend: "pi", readonly: true, tools: ["grep"], timeout_s: 90 } },
-    }),
-  );
-
-  const hProj = createHarness({ cwd: fx.workdirB });
-  subagentGuard(hProj.pi, {
-    binaryPath: fx.binaryPath,
-    env: {},
-    homedir: fakeHome,
-  });
-  const resProj = await hProj.callTool("subagent_enable", {});
-  assert.deepEqual(
-    resProj.details.roles.map((r) => r.name),
-    ["proj_scout"],
-  );
-
-  // Missing config fails closed.
-  const hMissing = createHarness({ cwd: fx.outsideDir });
-  subagentGuard(hMissing.pi, {
+  // Even when ~/.config/subagent-guard/config.json is absent, workspace .pi/subagent-guard.json must NEVER load.
+  const hWorkspaceOnly = createHarness({ cwd: fx.workdirB });
+  subagentGuard(hWorkspaceOnly.pi, {
     binaryPath: fx.binaryPath,
     env: {},
     homedir: path.join(fx.tmpDir, "no-such-home"),
   });
-  await assert.rejects(() => hMissing.callTool("subagent_enable", {}), /SUBAGENT_CONFIG_ERROR/);
+  await assert.rejects(
+    () => hWorkspaceOnly.callTool("subagent_enable", {}),
+    /SUBAGENT_CONFIG_ERROR/,
+  );
+
+  // Explicit SUBAGENT_GUARD_CONFIG env takes precedence over ~/.config/subagent-guard/config.json.
+  const envCfgPath = path.join(fx.tmpDir, "env-config.json");
+  fs.writeFileSync(
+    envCfgPath,
+    JSON.stringify({
+      max_concurrent: 5,
+      state_dir: fx.stateDir,
+      roles: { env_scout: { backend: "pi", readonly: true, tools: ["grep"], timeout_s: 90 } },
+    }),
+  );
+  const hEnv = createHarness({ cwd: fx.workdirB });
+  subagentGuard(hEnv.pi, {
+    binaryPath: fx.binaryPath,
+    env: { SUBAGENT_GUARD_CONFIG: envCfgPath },
+    homedir: fakeHome,
+  });
+  const resEnv = await hEnv.callTool("subagent_enable", {});
+  assert.deepEqual(
+    resEnv.details.roles.map((r) => r.name),
+    ["env_scout"],
+  );
 
   // Bad binary version fails closed.
   const badBehavior = path.join(fx.tmpDir, "bad-version.json");
@@ -823,6 +850,23 @@ test("parent edit/write guard blocks active and held writers across symlinks and
   });
   assert.equal(danglingBlock?.block, true);
 
+  // Filenames starting with ".." inside the locked workdir must also be blocked (not treated as "../").
+  const dotDotFileBlock = await h.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirA, "..notes.md") },
+  });
+  assert.equal(dotDotFileBlock?.block, true);
+  assert.match(dotDotFileBlock?.reason, /SUBAGENT_WRITER_ACTIVE/);
+
+  const dotDotDirBlock = await h.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(fx.workdirA, "..dir", "file.txt") },
+  });
+  assert.equal(dotDotDirBlock?.block, true);
+  assert.equal(isWithinDir(path.join(fx.workdirA, "..notes.md"), fx.workdirA), true);
+  assert.equal(pathsOverlap(path.join(fx.workdirA, "..dir", "file.txt"), fx.workdirA), true);
+  assert.equal(isWithinDir(path.join(fx.tmpDir, "outside"), fx.workdirA), false);
+
   // Unrelated directory outside workdirA remains writable by parent.
   assert.equal(
     await h.emit("tool_call", {
@@ -1101,4 +1145,309 @@ test("widget formats elapsed minutes as NmNs", async () => {
   assert.equal(formatElapsed(45_999), "45s");
   assert.equal(formatElapsed(60_000), "1m0s");
   assert.equal(formatElapsed(125_400), "2m5s");
+});
+
+test("preserves parent edit/write guard across durable .held.json markers, restarts, and terminating session switches", async (t) => {
+  const fx = setupFixture(t);
+  const canonA = fs.realpathSync(fx.workdirA);
+  const canonB = fs.realpathSync(fx.workdirB);
+  const locksDir = path.join(fx.stateDir, "locks");
+  fs.mkdirSync(locksDir, { recursive: true });
+
+  // 1. Durable .held.json blocks parent edit/write on a fresh Pi instance BEFORE subagent_enable.
+  const keyA = crypto.createHash("sha256").update(canonA).digest("hex");
+  const heldPathA = path.join(locksDir, `${keyA}.held.json`);
+  fs.writeFileSync(
+    heldPathA,
+    JSON.stringify({
+      run_id: "deadbeef1234",
+      workdir: canonA,
+      held_at: new Date().toISOString(),
+      reason: "unproven_exit",
+    }),
+  );
+
+  // Also test corrupt .held.json matching sha256(workdirB) fails closed.
+  const keyB = crypto.createHash("sha256").update(canonB).digest("hex");
+  const heldPathB = path.join(locksDir, `${keyB}.held.json`);
+  fs.writeFileSync(heldPathB, "{corrupt json");
+
+  const fresh = createHarness({ cwd: fx.workdirA, sessionId: "fresh-1" });
+  subagentGuard(fresh.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+  });
+  await fresh.emit("session_start");
+  // subagent_enable has NOT been called!
+  const beforeEnableBlockA = await fresh.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirA, "app.js") },
+  });
+  assert.equal(beforeEnableBlockA?.block, true);
+  assert.match(beforeEnableBlockA?.reason, /SUBAGENT_WRITER_ACTIVE.*durable unproven-exit hold.*deadbeef1234/);
+
+  const beforeEnableBlockB = await fresh.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(fx.workdirB, "..notes.md") },
+  });
+  assert.equal(beforeEnableBlockB?.block, true);
+  assert.match(beforeEnableBlockB?.reason, /SUBAGENT_WRITER_ACTIVE.*corrupt_hold_marker/);
+
+  // Unrelated dir outside both holds remains writable.
+  assert.equal(
+    await fresh.emit("tool_call", {
+      toolName: "write",
+      input: { path: path.join(fx.outsideDir, "ok.txt") },
+    }),
+    undefined,
+  );
+
+  // Durable hold continues blocking even after session_start switches to another session.
+  fresh.setSession("fresh-2", "leaf-2", [{ id: "leaf-2", type: "message" }]);
+  await fresh.emit("session_start");
+  const afterSwitchHoldBlock = await fresh.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirA, "app.js") },
+  });
+  assert.equal(afterSwitchHoldBlock?.block, true);
+
+  // Remove durable markers before testing live terminating writer across session switch.
+  fs.unlinkSync(heldPathA);
+  fs.unlinkSync(heldPathB);
+  assert.equal(
+    await fresh.emit("tool_call", {
+      toolName: "edit",
+      input: { path: path.join(fx.workdirA, "app.js") },
+    }),
+    undefined,
+  );
+
+  // 2a. Writable run still terminating after session_start switch keeps blocking until it exits proven.
+  const h = createHarness({ cwd: fx.workdirA, sessionId: "sw-1" });
+  subagentGuard(h.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 180,
+    stopGraceMs: 1000,
+    coalesceMs: 30,
+  });
+  await h.emit("session_start");
+  await h.callTool("subagent_enable", {});
+
+  await h.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:5000][SLOW_SIGTERM:180] slow clean teardown",
+  });
+
+  // Switch sessions immediately; writer was sent SIGTERM and takes 180ms to exit proven.
+  h.setSession("sw-2", "leaf-sw-2", [{ id: "leaf-sw-2", type: "message" }]);
+  await h.emit("session_start");
+
+  const whileTerminatingBlock = await h.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirA, "file.js") },
+  });
+  assert.equal(whileTerminatingBlock?.block, true);
+  assert.match(whileTerminatingBlock?.reason, /SUBAGENT_WRITER_ACTIVE/);
+
+  // Once the terminating writer finishes with exit_state=proven, parent edit is allowed again.
+  await waitFor(
+    async () =>
+      (await h.emit("tool_call", {
+        toolName: "edit",
+        input: { path: path.join(fx.workdirA, "file.js") },
+      })) === undefined,
+    2000,
+  );
+
+  // 2b. Stubborn writer killed by SIGKILL after session switch stays blocked (unproven exit).
+  const h2 = createHarness({ cwd: fx.workdirB, sessionId: "sw-k1" });
+  subagentGuard(h2.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 180,
+    stopGraceMs: 80,
+    coalesceMs: 30,
+  });
+  await h2.emit("session_start");
+  await h2.callTool("subagent_enable", {});
+
+  await h2.callTool("agent_spawn", {
+    role: "implementer",
+    workdir: fx.workdirB,
+    prompt: "[DELAY:5000][IGNORE_SIGTERM] stubborn writer",
+  });
+
+  h2.setSession("sw-k2", "leaf-sw-k2", [{ id: "leaf-sw-k2", type: "message" }]);
+  await h2.emit("session_start");
+  await sleep(220);
+
+  const afterSigkillBlock = await h2.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(fx.workdirB, "file.js") },
+  });
+  assert.equal(afterSigkillBlock?.block, true);
+  assert.match(afterSigkillBlock?.reason, /SUBAGENT_WRITER_ACTIVE/);
+
+  await fresh.emit("session_shutdown");
+  await h.emit("session_shutdown");
+  await h2.emit("session_shutdown");
+});
+
+test("eliminates discoverMeta cross-binding across concurrent sibling spawns on same role and workdir", async (t) => {
+  const fx = setupFixture(t);
+
+  // Case 1: Serialized launch handshake binds exact go_run_id per sibling without cross-binding.
+  const h1 = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h1.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 250,
+    tickIntervalMs: 25,
+    coalesceMs: 120,
+  });
+  await h1.emit("session_start");
+  await h1.callTool("subagent_enable", {});
+
+  const [a1, b1] = await Promise.all([
+    h1.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirA,
+      prompt: "[DELAY:140] prompt-alpha",
+    }),
+    h1.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirA,
+      prompt: "[DELAY:140] prompt-beta",
+    }),
+  ]);
+  assert.notEqual(a1.details.run_id, b1.details.run_id);
+
+  await waitFor(() => h1.sentMessages.length >= 1, 3000);
+  const stA1 = await h1.callTool("agent_status", { run_id: a1.details.run_id });
+  const stB1 = await h1.callTool("agent_status", { run_id: b1.details.run_id });
+  assert.match(stA1.details.worker_output.final_reply, /prompt-alpha/);
+  assert.match(stB1.details.worker_output.final_reply, /prompt-beta/);
+  assert.equal(stA1.details.run_id, a1.details.run_id);
+  assert.equal(stB1.details.run_id, b1.details.run_id);
+  await h1.emit("session_shutdown");
+
+  // Case 2: startupCheckMs=0 leaves both siblings unbound initially; pollActiveRuns refuses to guess
+  // and each run binds authoritatively from its own stdout JobSnapshot without cross-binding.
+  const h2 = createHarness({ cwd: fx.workdirB });
+  subagentGuard(h2.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 0,
+    tickIntervalMs: 20,
+    coalesceMs: 120,
+  });
+  await h2.emit("session_start");
+  await h2.callTool("subagent_enable", {});
+
+  const [a2, b2] = await Promise.all([
+    h2.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirB,
+      prompt: "[DELAY:140] unbound-alpha",
+    }),
+    h2.callTool("agent_spawn", {
+      role: "scout",
+      workdir: fx.workdirB,
+      prompt: "[DELAY:140] unbound-beta",
+    }),
+  ]);
+  assert.match(a2.details.run_id, /^run_/);
+  assert.match(b2.details.run_id, /^run_/);
+
+  await waitFor(async () => {
+    const sa = await h2.callTool("agent_status", { run_id: a2.details.run_id });
+    const sb = await h2.callTool("agent_status", { run_id: b2.details.run_id });
+    return (
+      sa.details.supervisor_evidence.state === "completed" &&
+      sb.details.supervisor_evidence.state === "completed"
+    );
+  }, 3000);
+
+  const stA2 = await h2.callTool("agent_status", { run_id: a2.details.run_id });
+  const stB2 = await h2.callTool("agent_status", { run_id: b2.details.run_id });
+  assert.match(stA2.details.worker_output.final_reply, /unbound-alpha/);
+  assert.match(stB2.details.worker_output.final_reply, /unbound-beta/);
+  assert.notEqual(stA2.details.run_id, stB2.details.run_id);
+  await h2.emit("session_shutdown");
+});
+
+test("deterministically recovers held completions after cancelled /tree or switch preflight", async (t) => {
+  const fx = setupFixture(t);
+
+  // Case 1: Idle timer recovery when Escape cancels /tree (isIdle flips false -> true, no session_tree event).
+  let idle = false;
+  const h1 = createHarness({ cwd: fx.workdirA });
+  const makeIdleCtx = () => h1.makeCtx({ isIdle: () => idle });
+
+  subagentGuard(h1.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 30,
+    preflightRecoveryMs: 60,
+  });
+  await h1.emit("session_start", {}, makeIdleCtx());
+  await h1.callTool("subagent_enable", {}, makeIdleCtx());
+
+  await h1.callTool(
+    "agent_spawn",
+    { role: "scout", workdir: fx.workdirA, prompt: "[DELAY:50] cancelled-tree-idle" },
+    makeIdleCtx(),
+  );
+  await h1.emit("session_before_tree", {}, makeIdleCtx());
+  await sleep(160);
+  assert.equal(h1.sentMessages.length, 0, "must stay held while dialog is active (isIdle=false)");
+
+  // User presses Escape: session returns to idle without emitting session_tree.
+  idle = true;
+  await waitFor(() => h1.sentMessages.length === 1, 1500);
+  assert.match(h1.sentMessages[0].msg.content, /cancelled-tree-idle/);
+  await h1.emit("session_shutdown");
+
+  // Case 2: Interactive input (ignoring non-interactive input) and agent_start recover cancelled preflight.
+  const h2 = createHarness({ cwd: fx.workdirA });
+  subagentGuard(h2.pi, {
+    binaryPath: fx.binaryPath,
+    configPath: fx.configPath,
+    startupCheckMs: 120,
+    coalesceMs: 30,
+  });
+  await h2.emit("session_start");
+  await h2.callTool("subagent_enable", {});
+
+  await h2.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:50] recover-on-input",
+  });
+  await h2.emit("session_before_switch");
+  await sleep(140);
+  assert.equal(h2.sentMessages.length, 0);
+
+  await h2.emit("input", { source: "extension" });
+  assert.equal(h2.sentMessages.length, 0, "non-interactive input must not release preflight");
+
+  await h2.emit("input", { source: "interactive" });
+  assert.equal(h2.sentMessages.length, 1, "interactive input must release cancelled preflight");
+
+  await h2.callTool("agent_spawn", {
+    role: "scout",
+    workdir: fx.workdirA,
+    prompt: "[DELAY:50] recover-on-agent-start",
+  });
+  await h2.emit("session_before_fork");
+  await sleep(140);
+  assert.equal(h2.sentMessages.length, 1);
+
+  await h2.emit("agent_start");
+  assert.equal(h2.sentMessages.length, 2, "agent_start must release cancelled preflight");
+
+  await h2.emit("session_shutdown");
 });

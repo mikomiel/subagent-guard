@@ -39,16 +39,22 @@ Install the `subagent-guard` binary and place `subagent-guard-pi-<version>.tgz`
 
 ### Config discovery
 
+Configuration is loaded strictly from host-owned locations outside the target
+workspace:
+
 1. `options.configPath` (programmatic/test override)
 2. `SUBAGENT_GUARD_CONFIG` environment variable
-3. `<cwd>/.pi/subagent-guard.json`
-4. `~/.config/subagent-guard/config.json`
+3. `~/.config/subagent-guard/config.json`
 
-Example project setup:
+Workspace-local files such as `<cwd>/.pi/subagent-guard.json` are intentionally
+**never** auto-loaded, so untrusted repository contents or parent write tools
+cannot inject `roles.*.command`, `sandbox`, or `hooks` settings.
+
+Example setup:
 
 ```sh
 export SUBAGENT_GUARD_BIN="/usr/local/bin/subagent-guard"
-export SUBAGENT_GUARD_CONFIG="/workspace/example/.pi/subagent-guard.json"
+export SUBAGENT_GUARD_CONFIG="$HOME/.config/subagent-guard/config.json"
 ```
 
 The extension reads the operator JSON file read-only (capped at `1 MiB`) to
@@ -145,8 +151,13 @@ launch time.
   unref'd timer) batch into one `pi.sendMessage` call with
   `customType: "subagent-guard"`, `display: true`, `deliverAs: "steer"`, and
   `triggerTurn: true`.
-- **Preflight hold:** `session_before_switch`, `session_before_fork`, and
-  `session_before_tree` pause wakeup delivery without dropping pending runs.
+- **Preflight hold and cancelled-dialog recovery:** `session_before_switch`,
+  `session_before_fork`, and `session_before_tree` pause wakeup delivery
+  without dropping pending runs. Because Pi emits no explicit cancel event if
+  a user presses Escape on a `/tree` or switch prompt, held wakeups recover
+  deterministically on interactive `input`, `agent_start`, `tool_call`, or an
+  unref'd idle check (`preflightRecoveryMs`, default `250ms`) once
+  `ctx.isIdle() === true` in the unchanged session.
 - **Compaction hold and flush:** `session_before_compact` pauses wakeups;
   `session_compact` and `session_compact_failed` clear the compaction hold and
   flush pending wakeups for the unchanged session and branch.
@@ -169,12 +180,16 @@ against session `cwd`.
 
 - Blocks with `{ block: true, reason: "SUBAGENT_WRITER_ACTIVE: ..." }` whenever
   the canonical target overlaps any directory owned by:
-  - a running writable (`readonly: false`) subagent, or
+  - a running or still-terminating writable (`readonly: false`) subagent
+    (including one sent `SIGTERM` on a `session_start` switch until it proves
+    clean exit),
   - a finished writable subagent whose teardown was held
-    (`exit_state !== "proven"` or `hooks.teardown_held === true`).
+    (`exit_state !== "proven"` or `hooks.teardown_held === true`), or
+  - a durable `<stateDir>/locks/*.held.json` unproven-exit lock marker on disk
+    (enforced even across Pi restarts and before `subagent_enable` is called).
 - Never blocks when only read-only (`readonly: true`) subagents are active or
   when writable subagents exited with `exit_state === "proven"` and
-  `teardown_held === false`.
+  `teardown_held === false` and no durable `.held.json` lock remains.
 
 ## Live progress widget and `/agents` command
 

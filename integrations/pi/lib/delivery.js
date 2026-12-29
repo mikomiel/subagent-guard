@@ -1,6 +1,8 @@
 import { formatWakeupBatch } from "./ui.js";
 
 export const DEFAULT_COALESCE_MS = 150;
+export const DEFAULT_PREFLIGHT_RECOVERY_MS = 250;
+const MAX_PREFLIGHT_RECOVERY_MS = 1000;
 
 export function getSessionId(ctx) {
   try {
@@ -68,11 +70,17 @@ export function createDeliveryController(pi, options = {}) {
     Number.isFinite(options.coalesceMs) && options.coalesceMs >= 0
       ? options.coalesceMs
       : DEFAULT_COALESCE_MS;
+  const preflightRecoveryMs =
+    Number.isFinite(options.preflightRecoveryMs) && options.preflightRecoveryMs > 0
+      ? options.preflightRecoveryMs
+      : DEFAULT_PREFLIGHT_RECOVERY_MS;
   const formatEnvelope = options.formatEnvelope ?? ((run) => run);
 
   let currentCtx = null;
   let boundSessionId = null;
   let preflight = false;
+  let preflightEpoch = 0;
+  let preflightRecoveryTimer = null;
   let compacting = false;
   let closed = false;
   let coalesceTimer = null;
@@ -83,6 +91,56 @@ export function createDeliveryController(pi, options = {}) {
       clearTimeout(coalesceTimer);
       coalesceTimer = null;
     }
+  }
+
+  function clearPreflightRecoveryTimer() {
+    if (preflightRecoveryTimer !== null) {
+      clearTimeout(preflightRecoveryTimer);
+      preflightRecoveryTimer = null;
+    }
+  }
+
+  function schedulePreflightRecovery(attempt, delayMs) {
+    clearPreflightRecoveryTimer();
+    if (closed || !preflight || preflightEpoch !== attempt.epoch) {
+      return;
+    }
+    const probeCtx = attempt.ctx ?? currentCtx;
+    if (typeof probeCtx?.isIdle !== "function") {
+      return;
+    }
+    preflightRecoveryTimer = setTimeout(() => {
+      preflightRecoveryTimer = null;
+      if (closed || !preflight || preflightEpoch !== attempt.epoch) {
+        return;
+      }
+      const activeCtx = attempt.ctx ?? currentCtx;
+      const curSid = getSessionId(activeCtx) ?? getSessionId(currentCtx) ?? boundSessionId;
+      if (attempt.sessionId !== null && curSid !== null && curSid !== attempt.sessionId) {
+        return;
+      }
+      let idle;
+      try {
+        idle = activeCtx?.isIdle?.();
+      } catch {
+        return;
+      }
+      if (idle === true) {
+        preflight = false;
+        if (!compacting && pending.length > 0) {
+          flush();
+        }
+        return;
+      }
+      if (idle === false) {
+        const nextDelay = Math.min(
+          MAX_PREFLIGHT_RECOVERY_MS,
+          Math.max(preflightRecoveryMs, delayMs * 2),
+        );
+        schedulePreflightRecovery(attempt, nextDelay);
+      }
+    }, delayMs);
+    preflightRecoveryTimer.unref?.();
   }
 
   function bindContext(ctx) {
@@ -190,7 +248,16 @@ export function createDeliveryController(pi, options = {}) {
     if (closed) return;
     bindContext(ctx);
     preflight = true;
+    preflightEpoch += 1;
     clearCoalesceTimer();
+    schedulePreflightRecovery(
+      {
+        epoch: preflightEpoch,
+        sessionId: getSessionId(ctx) ?? boundSessionId,
+        ctx: ctx ?? currentCtx,
+      },
+      preflightRecoveryMs,
+    );
   }
 
   function holdCompaction(ctx) {
@@ -213,6 +280,7 @@ export function createDeliveryController(pi, options = {}) {
     if (closed) return;
     bindContext(ctx);
     preflight = false;
+    clearPreflightRecoveryTimer();
 
     for (const run of allRuns) {
       if (!isOriginOnBranch(run.origin, ctx, boundSessionId)) {
@@ -241,8 +309,9 @@ export function createDeliveryController(pi, options = {}) {
     }
     bindContext(ctx);
     preflight = false;
+    clearPreflightRecoveryTimer();
     if (pending.length > 0) {
-      scheduleFlush();
+      flush();
     }
   }
 
@@ -252,6 +321,7 @@ export function createDeliveryController(pi, options = {}) {
     const sessionChanged =
       boundSessionId !== null && newSessionId !== null && newSessionId !== boundSessionId;
     currentCtx = ctx ?? currentCtx;
+    clearPreflightRecoveryTimer();
     if (sessionChanged) {
       clearCoalesceTimer();
       for (const run of pending) {
@@ -275,6 +345,7 @@ export function createDeliveryController(pi, options = {}) {
     preflight = false;
     compacting = false;
     clearCoalesceTimer();
+    clearPreflightRecoveryTimer();
     for (const run of pending) {
       run.wakeupRetired = true;
     }

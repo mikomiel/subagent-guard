@@ -2,6 +2,7 @@ import {
   loadOperatorConfig,
   resolveBinaryPath,
   resolveConfigPath,
+  resolveGuardStateDir,
   summarizeRoles,
   validateToolArgs,
   verifyBinary,
@@ -44,6 +45,7 @@ export default function subagentGuard(pi, options = {}) {
 
   const delivery = createDeliveryController(pi, {
     coalesceMs: options.coalesceMs,
+    preflightRecoveryMs: options.preflightRecoveryMs,
     formatEnvelope: formatRunEnvelope,
   });
 
@@ -92,6 +94,13 @@ export default function subagentGuard(pi, options = {}) {
     resolvedBinaryPath = binaryPath;
     resolvedConfig = config;
     return { binaryPath, config, cwd };
+  }
+
+  function resolveGuardStateDirForContext(ctx) {
+    if (resolvedConfig?.stateDir) {
+      return resolvedConfig.stateDir;
+    }
+    return resolveGuardStateDir(options, ctx?.cwd ?? process.cwd(), env, homedir);
   }
 
   function requireEnabled() {
@@ -373,9 +382,24 @@ export default function subagentGuard(pi, options = {}) {
       delivery.close();
     });
 
+    pi.on("input", (event, ctx) => {
+      if (!event || event.source === undefined || event.source === "interactive") {
+        delivery.recoverCancelledPreflight(ctx);
+      }
+    });
+
+    pi.on("agent_start", (_event, ctx) => {
+      delivery.recoverCancelledPreflight(ctx);
+    });
+
     pi.on("tool_call", (event, ctx) => {
       delivery.recoverCancelledPreflight(ctx);
-      return checkParentMutationGuard(event, ctx, () => supervisor.listRuns());
+      return checkParentMutationGuard(
+        event,
+        ctx,
+        () => supervisor.guardRuns(),
+        resolveGuardStateDirForContext,
+      );
     });
   }
 

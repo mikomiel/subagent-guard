@@ -223,7 +223,37 @@ export function createRunSupervisor(options = {}) {
   const aliasToRun = new Map();
   const claimedGoRunIds = new Set();
   const retiredActiveRuns = new Set();
+  const retainedWriters = new Set();
+  let launchQueue = Promise.resolve();
   let ticker = null;
+
+  function enqueueLaunch(fn) {
+    const task = launchQueue.then(fn, fn);
+    launchQueue = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
+  }
+
+  function guardRuns() {
+    if (retainedWriters.size === 0) {
+      return runs;
+    }
+    return Array.from(new Set([...runs, ...retainedWriters]));
+  }
+
+  function hasAmbiguousUnboundPeer(run) {
+    return runs.some(
+      (other) =>
+        other !== run &&
+        other.state === "running" &&
+        !other.goRunId &&
+        other.role === run.role &&
+        other.workdir === run.workdir &&
+        (other.parentRunId || "") === (run.parentRunId || ""),
+    );
+  }
 
   function activeRuns() {
     return runs.filter((run) => run.state === "running");
@@ -273,6 +303,9 @@ export function createRunSupervisor(options = {}) {
 
   function discoverMeta(run) {
     if (run.goRunId || !run.stateDir) return Boolean(run.goRunId);
+    if (hasAmbiguousUnboundPeer(run)) {
+      return false;
+    }
     const runsDir = path.join(run.stateDir, "runs");
     let entries;
     try {
@@ -281,8 +314,7 @@ export function createRunSupervisor(options = {}) {
       return false;
     }
 
-    let best = null;
-    let bestDelta = Infinity;
+    const candidates = [];
 
     for (const entry of entries) {
       if (entry.isSymbolicLink() || !entry.isDirectory() || !RUN_ID_RE.test(entry.name)) continue;
@@ -300,16 +332,11 @@ export function createRunSupervisor(options = {}) {
         continue;
       }
 
-      const metaStart = meta.started_at ? Date.parse(meta.started_at) : run.startedAtMs;
-      const delta = Number.isFinite(metaStart) ? Math.abs(metaStart - run.startedAtMs) : 0;
-      if (delta < bestDelta) {
-        bestDelta = delta;
-        best = { id: entry.name, meta };
-      }
+      candidates.push({ id: entry.name, meta });
     }
 
-    if (best) {
-      bindGoRunId(run, best.id, best.meta);
+    if (candidates.length === 1) {
+      bindGoRunId(run, candidates[0].id, candidates[0].meta);
       return true;
     }
     return false;
@@ -525,6 +552,9 @@ export function createRunSupervisor(options = {}) {
     }
 
     retiredActiveRuns.delete(run);
+    if (retainedWriters.has(run) && run.exitState === "proven" && !run.hooks?.teardown_held) {
+      retainedWriters.delete(run);
+    }
     run.finishedAtMs = nowFn();
     stopTickerIfIdle();
     onWidgetDirty();
@@ -619,7 +649,11 @@ export function createRunSupervisor(options = {}) {
     });
   }
 
-  async function launchSubprocess({
+  async function launchSubprocess(spec) {
+    return enqueueLaunch(() => launchSubprocessSerialized(spec));
+  }
+
+  async function launchSubprocessSerialized({
     binaryPath,
     config,
     args,
@@ -637,7 +671,7 @@ export function createRunSupervisor(options = {}) {
     }
 
     if (!role.readonly) {
-      const blocker = findBlockingWriter(canonWorkdir, runs);
+      const blocker = findBlockingWriter(canonWorkdir, guardRuns());
       if (blocker) {
         const id = blocker.goRunId || blocker.handleId;
         throw new Error(
@@ -958,6 +992,10 @@ export function createRunSupervisor(options = {}) {
     }
     for (const run of runs) {
       run.wakeupRetired = true;
+      run.sessionRetired = true;
+      if (!run.readonly && (!run.settled || run.exitState !== "proven" || run.hooks?.teardown_held === true)) {
+        retainedWriters.add(run);
+      }
       if (!run.settled) {
         retiredActiveRuns.add(run);
         sendTerminate(run);
@@ -973,7 +1011,7 @@ export function createRunSupervisor(options = {}) {
       clearInterval(ticker);
       ticker = null;
     }
-    const allLive = new Set([...runs, ...retiredActiveRuns]);
+    const allLive = new Set([...runs, ...retiredActiveRuns, ...retainedWriters]);
     for (const run of allLive) {
       run.wakeupRetired = true;
       clearKillTimer(run);
@@ -999,6 +1037,7 @@ export function createRunSupervisor(options = {}) {
     shutdown,
     getRun: (id) => (typeof id === "string" ? aliasToRun.get(id.trim()) ?? null : null),
     listRuns: () => runs,
+    guardRuns,
     activeCount: () => activeRuns().length,
     hasActiveTicker: () => ticker !== null,
   };

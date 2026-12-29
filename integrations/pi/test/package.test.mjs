@@ -92,3 +92,82 @@ test("scripts/pack_pi.py produces verified tarball without tests", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("scripts/pack_pi.py rejects source symlinks before packing", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-symlink-"));
+  try {
+    const fakeRepo = path.join(tmpDir, "repo");
+    const outDir = path.join(tmpDir, "out");
+    fs.mkdirSync(path.join(fakeRepo, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, "integrations", "pi"), { recursive: true });
+    fs.copyFileSync(
+      path.join(repoRoot, "scripts", "pack_pi.py"),
+      path.join(fakeRepo, "scripts", "pack_pi.py"),
+    );
+    fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(fakeRepo, "LICENSE"));
+    for (const file of ["package.json", "README.md"]) {
+      fs.copyFileSync(path.join(pkgDir, file), path.join(fakeRepo, "integrations", "pi", file));
+    }
+    for (const dir of ["extensions", "lib", "skills"]) {
+      fs.cpSync(path.join(pkgDir, dir), path.join(fakeRepo, "integrations", "pi", dir), {
+        recursive: true,
+      });
+    }
+
+    // Plant a symlink inside integrations/pi/lib/.
+    const libLink = path.join(fakeRepo, "integrations", "pi", "lib", "leaked.js");
+    fs.symlinkSync(path.join(fakeRepo, "LICENSE"), libLink);
+
+    assert.throws(
+      () =>
+        execFileSync(
+          "python3",
+          [
+            "-I",
+            path.join(fakeRepo, "scripts", "pack_pi.py"),
+            "--version",
+            "0.0.1",
+            "--output",
+            outDir,
+          ],
+          { cwd: fakeRepo, stdio: "pipe" },
+        ),
+      (err) => {
+        const stderr = err?.stderr ? err.stderr.toString("utf8") : "";
+        assert.match(stderr, /symlink/i);
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(path.join(outDir, "subagent-guard-pi-0.0.1.tgz")), false);
+
+    // Remove lib symlink and replace README.md with a symlink to verify top-level files are checked too.
+    fs.unlinkSync(libLink);
+    const readmePath = path.join(fakeRepo, "integrations", "pi", "README.md");
+    fs.unlinkSync(readmePath);
+    fs.symlinkSync(path.join(fakeRepo, "LICENSE"), readmePath);
+
+    assert.throws(
+      () =>
+        execFileSync(
+          "python3",
+          [
+            "-I",
+            path.join(fakeRepo, "scripts", "pack_pi.py"),
+            "--version",
+            "0.0.1",
+            "--output",
+            outDir,
+          ],
+          { cwd: fakeRepo, stdio: "pipe" },
+        ),
+      (err) => {
+        const stderr = err?.stderr ? err.stderr.toString("utf8") : "";
+        assert.match(stderr, /symlink/i);
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(path.join(outDir, "subagent-guard-pi-0.0.1.tgz")), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

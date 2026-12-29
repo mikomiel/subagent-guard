@@ -72,19 +72,45 @@ export function resolveConfigPath(options = {}, cwd = process.cwd(), env = proce
     return path.resolve(cwd, explicitEnv);
   }
 
-  const projectConfig = path.join(cwd, ".pi", "subagent-guard.json");
-  if (fs.existsSync(projectConfig)) {
-    return projectConfig;
-  }
-
   const userConfig = path.join(homedir, ".config", "subagent-guard", "config.json");
   if (fs.existsSync(userConfig)) {
     return userConfig;
   }
 
   throw new Error(
-    "SUBAGENT_CONFIG_ERROR: no operator config found (checked SUBAGENT_GUARD_CONFIG, .pi/subagent-guard.json, and ~/.config/subagent-guard/config.json)",
+    "SUBAGENT_CONFIG_ERROR: no operator config found (checked SUBAGENT_GUARD_CONFIG and ~/.config/subagent-guard/config.json; workspace .pi/ configs are never auto-loaded)",
   );
+}
+
+export function resolveGuardStateDir(options = {}, cwd = process.cwd(), env = process.env, homedir = os.homedir()) {
+  let configPath;
+  try {
+    configPath = resolveConfigPath(options, cwd, env, homedir);
+  } catch {
+    return defaultStateDir();
+  }
+  try {
+    const stat = fs.statSync(configPath);
+    if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) {
+      return defaultStateDir();
+    }
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.state_dir === "string" &&
+      parsed.state_dir.trim() &&
+      !parsed.state_dir.includes("\0")
+    ) {
+      return path.isAbsolute(parsed.state_dir)
+        ? path.normalize(parsed.state_dir)
+        : path.resolve(cwd, parsed.state_dir);
+    }
+  } catch {
+    // Fall back to default state_dir when host config cannot be read.
+  }
+  return defaultStateDir();
 }
 
 function parseOptionalInt(field, raw, fallback, minVal, maxVal) {

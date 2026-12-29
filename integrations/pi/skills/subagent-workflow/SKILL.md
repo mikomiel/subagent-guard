@@ -18,7 +18,9 @@ sessions pay zero extra tool-schema tokens.
 2. Read the returned `roles` (`name`, `readonly`, `tools`, `timeout_s`) and
    `max_concurrent` limit from the operator configuration.
 3. Never try to pass executable paths, config paths, Bubblewrap flags, or hook
-   scripts in tool arguments; those are strictly operator-owned.
+   scripts in tool arguments, and never expect workspace `.pi/subagent-guard.json`
+   files to load; configuration comes strictly from host-owned operator paths
+   (`SUBAGENT_GUARD_CONFIG` or `~/.config/subagent-guard/config.json`).
 
 ## 2. Scope each run and separate writers
 

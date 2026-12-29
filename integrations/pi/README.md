@@ -23,13 +23,13 @@ Package layout:
 ## Prerequisites
 
 1. Install the `subagent-guard` binary on `PATH` (or set `SUBAGENT_GUARD_BIN`).
-2. Create an operator-owned JSON configuration file (see
+2. Create an operator-owned JSON configuration file outside the workspace (see
    `examples/subagent-guard.json` in the repository root). The extension
-   resolves config in this order:
+   resolves config strictly from host-owned locations in this order (workspace
+   `.pi/subagent-guard.json` files are never auto-loaded):
    1. `options.configPath` (programmatic/test injection)
    2. `SUBAGENT_GUARD_CONFIG` environment variable
-   3. `<cwd>/.pi/subagent-guard.json`
-   4. `~/.config/subagent-guard/config.json`
+   3. `~/.config/subagent-guard/config.json`
 
 ## Key Capabilities
 
@@ -47,9 +47,12 @@ Package layout:
   compaction, drop abandoned `/tree` branches, and terminate stale runs on
   session switch or shutdown.
 - **Parent `edit`/`write` guard:** Intercepts `edit` and `write` calls targeting
-  canonical paths (including symlinks and non-existent nested files) inside any
-  active or unproven/teardown-held writable subagent workdir. Read-only roles
-  never block parent edits.
+  canonical paths (including symlinks, dangling symlinks, `"..*"` filenames,
+  and non-existent nested files) inside any active, terminating, or
+  unproven/teardown-held writable subagent workdir, as well as durable
+  `<stateDir>/locks/*.held.json` markers across session switches and Pi
+  restarts (even before `subagent_enable`). Read-only roles never block parent
+  edits.
 - **Below-editor widget & `/agents` command:** Shows active run count, role,
   elapsed time, and live `last_tool`, clearing itself when idle. `/agents`
   lists session runs and `/agents <run_id>` prints detailed supervisor evidence.
