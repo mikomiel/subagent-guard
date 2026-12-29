@@ -192,10 +192,14 @@ export function loadOperatorConfig(configPath, cwd = process.cwd()) {
       throw new Error(`SUBAGENT_CONFIG_ERROR: role ${JSON.stringify(name)} must be an object`);
     }
 
-    let readonly = false;
+    const isScout = rawRole.backend === "scout";
+    let readonly = isScout;
     if (rawRole.readonly !== undefined) {
       if (typeof rawRole.readonly !== "boolean") {
         throw new Error(`SUBAGENT_CONFIG_ERROR: roles.${name}.readonly must be a boolean`);
+      }
+      if (isScout && rawRole.readonly === false) {
+        throw new Error(`SUBAGENT_CONFIG_ERROR: roles.${name}.readonly must be true for scout backend`);
       }
       readonly = rawRole.readonly;
     }

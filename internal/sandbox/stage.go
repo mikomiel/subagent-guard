@@ -14,6 +14,10 @@ type stagedRole struct {
 	Backend   string   `json:"backend"`
 	Provider  string   `json:"provider"`
 	Model     string   `json:"model"`
+	APIFamily string   `json:"api_family,omitempty"`
+	BaseURL   string   `json:"base_url,omitempty"`
+	APIKeyEnv string   `json:"api_key_env,omitempty"`
+	MaxTurns  int      `json:"max_turns,omitempty"`
 	Effort    string   `json:"effort"`
 	Readonly  bool     `json:"readonly"`
 	Tools     []string `json:"tools"`
@@ -47,6 +51,10 @@ func StageRoleConfig(parentDir, roleName string, role config.RoleConfig) (string
 		Backend:   role.Backend,
 		Provider:  role.Provider,
 		Model:     role.Model,
+		APIFamily: role.APIFamily,
+		BaseURL:   role.BaseURL,
+		APIKeyEnv: role.APIKeyEnv,
+		MaxTurns:  role.MaxTurns,
 		Effort:    role.Effort,
 		Readonly:  role.Readonly,
 		Tools:     tools,

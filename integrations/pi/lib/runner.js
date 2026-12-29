@@ -250,8 +250,7 @@ export function createRunSupervisor(options = {}) {
         other.state === "running" &&
         !other.goRunId &&
         other.role === run.role &&
-        other.workdir === run.workdir &&
-        (other.parentRunId || "") === (run.parentRunId || ""),
+        other.workdir === run.workdir,
     );
   }
 
@@ -328,7 +327,9 @@ export function createRunSupervisor(options = {}) {
       if (typeof meta.workdir !== "string" || safeRealpath(meta.workdir) !== run.workdir) {
         continue;
       }
-      if (run.parentRunId && meta.parent_run_id !== run.parentRunId) {
+      if (run.parentRunId) {
+        if (meta.parent_run_id !== run.parentRunId) continue;
+      } else if (meta.parent_run_id) {
         continue;
       }
 

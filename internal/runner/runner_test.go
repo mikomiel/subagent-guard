@@ -3,9 +3,13 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1153,6 +1157,296 @@ func TestManagerClearHeldAndRoles(t *testing.T) {
 	}
 	if _, err := mgr.Wait(context.Background(), staleID); !errors.Is(err, ErrRunNotLive) {
 		t.Fatalf("Wait(stale running) error = %v, want ErrRunNotLive", err)
+	}
+}
+
+func TestManagerScoutBackendLifecycleAndPolicies(t *testing.T) {
+	workDir := t.TempDir()
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "note.txt"), []byte("scout-observed-content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hookLog := filepath.Join(t.TempDir(), "hooks.jsonl")
+	preHook := filepath.Join(t.TempDir(), "pre.sh")
+	postHook := filepath.Join(t.TempDir(), "post.sh")
+	if err := os.WriteFile(preHook, []byte("#!/bin/sh\ncat >> \""+hookLog+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(postHook, []byte("#!/bin/sh\ncat >> \""+hookLog+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	seenContinueHistory := false
+	enteredSlow := make(chan struct{}, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-scout-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		bodyStr := string(body)
+		if strings.Contains(bodyStr, "block-until-stop") {
+			select {
+			case enteredSlow <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			return
+		}
+		if strings.Contains(bodyStr, "follow-up") && strings.Contains(bodyStr, "first-done:") {
+			mu.Lock()
+			seenContinueHistory = true
+			mu.Unlock()
+		}
+
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(body, &req)
+		hasToolMsg := false
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				hasToolMsg = true
+				break
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if !hasToolMsg && !strings.Contains(bodyStr, "follow-up") {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"note.txt\"}"}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}`))
+			return
+		}
+		if strings.Contains(bodyStr, "follow-up") {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"continued-ok"}}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"first-done: scout-observed-content"}}],"usage":{"prompt_tokens":18,"completion_tokens":6,"total_tokens":24}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	baseCfg := config.Config{
+		MaxConcurrent:  2,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 4096,
+		GracePeriodMS:  500,
+		StateDir:       stateDir,
+		Sandbox: config.SandboxConfig{
+			Enabled:      true,
+			AllowNetwork: true,
+		},
+		Hooks: config.HooksConfig{
+			PreStart: preHook,
+			PostExit: postHook,
+			TimeoutS: 5,
+		},
+		Roles: map[string]config.RoleConfig{
+			"scout": {
+				Backend:   "scout",
+				APIFamily: "openai",
+				BaseURL:   srv.URL + "/v1",
+				Model:     "test-model",
+				APIKeyEnv: "TEST_SCOUT_API_KEY",
+				Readonly:  true,
+				Tools:     []string{"read", "ls"},
+				MaxHeapMB: 64,
+				MaxTurns:  6,
+				TimeoutS:  15,
+			},
+		},
+	}
+
+	mgr, err := NewManager(Options{
+		Config:  baseCfg,
+		Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	// Two parallel read-only scout runs succeed without writer-lock contention.
+	r1, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "inspect note 1"})
+	if err != nil {
+		t.Fatalf("Spawn r1: %v", err)
+	}
+	r2, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "inspect note 2"})
+	if err != nil {
+		t.Fatalf("Spawn r2: %v", err)
+	}
+	s1, err := mgr.Wait(context.Background(), r1.RunID)
+	if err != nil {
+		t.Fatalf("Wait r1: %v", err)
+	}
+	s2, err := mgr.Wait(context.Background(), r2.RunID)
+	if err != nil {
+		t.Fatalf("Wait r2: %v", err)
+	}
+	for _, s := range []JobSnapshot{s1, s2} {
+		if s.Backend != "scout" || s.State != StateCompleted || s.ExitState != procgroup.ExitProven || s.ExitCode != 0 {
+			t.Fatalf("unexpected scout snapshot: %+v", s)
+		}
+		if s.Sandbox != (SandboxDiag{Enabled: true, Confinement: "os.Root", Readonly: true, AllowNetwork: true}) {
+			t.Fatalf("unexpected scout sandbox diag: %+v", s.Sandbox)
+		}
+		if s.Hooks.PreStart != hooks.StatusPassed || s.Hooks.PostExit != hooks.StatusPassed {
+			t.Fatalf("unexpected scout hooks diag: %+v", s.Hooks)
+		}
+		if s.Turns != 2 || s.LastTool != "read" || s.Usage.TotalTokens != 41 {
+			t.Fatalf("unexpected scout summary: turns=%d last_tool=%q usage=%+v", s.Turns, s.LastTool, s.Usage)
+		}
+		if !strings.Contains(s.FinalReply, "first-done: scout-observed-content") {
+			t.Fatalf("unexpected final reply: %q", s.FinalReply)
+		}
+	}
+
+	// Hooks received backend=scout and readonly=true payloads.
+	hookBytes, err := os.ReadFile(hookLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hookBytes), `"backend":"scout"`) || !strings.Contains(string(hookBytes), `"readonly":true`) {
+		t.Fatalf("hook payload missing scout fields: %s", string(hookBytes))
+	}
+
+	// Continue resumes from persisted session.jsonl.
+	cont, err := mgr.Continue(context.Background(), ContinueRequest{ParentRunID: s1.RunID, Prompt: "follow-up check"})
+	if err != nil {
+		t.Fatalf("Continue: %v", err)
+	}
+	cs, err := mgr.Wait(context.Background(), cont.RunID)
+	if err != nil || cs.State != StateCompleted || cs.ParentRunID != s1.RunID || cs.FinalReply != "continued-ok" {
+		t.Fatalf("unexpected continue result: err=%v snap=%+v", err, cs)
+	}
+	mu.Lock()
+	sawHist := seenContinueHistory
+	mu.Unlock()
+	if !sawHist {
+		t.Fatal("Continue did not transmit prior session history")
+	}
+
+	// Stop cancels an in-flight scout HTTP call cleanly as StateStopped / ExitProven.
+	slow, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "block-until-stop"})
+	if err != nil {
+		t.Fatalf("Spawn slow: %v", err)
+	}
+	select {
+	case <-enteredSlow:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow scout request never reached test server")
+	}
+	stopped, err := mgr.Stop(slow.RunID)
+	if err != nil || stopped.State != StateStopped || !stopped.Stopped || stopped.ExitState != procgroup.ExitProven {
+		t.Fatalf("unexpected Stop result: err=%v snap=%+v", err, stopped)
+	}
+
+	// MemAvailable guard refuses scout admission when memory is insufficient.
+	lowMgr, err := NewManager(Options{
+		Config:  baseCfg,
+		Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: func() ([]byte, error) { return []byte("MemAvailable: 1024 kB\n"), nil }},
+		BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lowMgr.Close() })
+	if _, err := lowMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); !errors.Is(err, memguard.ErrInsufficientMemory) {
+		t.Fatalf("expected ErrInsufficientMemory, got %v", err)
+	}
+
+	// sandbox.enabled=true with allow_network=false refuses scout.
+	noNetCfg := baseCfg
+	noNetCfg.Sandbox.AllowNetwork = false
+	noNetMgr, err := NewManager(Options{
+		Config:  noNetCfg,
+		Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = noNetMgr.Close() })
+	if _, err := noNetMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "allow_network=false") {
+		t.Fatalf("expected allow_network refusal, got %v", err)
+	}
+
+	// Explicit role allow_network=false refuses scout even when sandbox.enabled=false.
+	allowFalse := false
+	roleNoNetCfg := baseCfg
+	roleNoNetCfg.Sandbox.Enabled = false
+	roleCopy := roleNoNetCfg.Roles["scout"]
+	roleCopy.AllowNetwork = &allowFalse
+	roleNoNetCfg.Roles = map[string]config.RoleConfig{"scout": roleCopy}
+	roleNoNetMgr, err := NewManager(Options{
+		Config:  roleNoNetCfg,
+		Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = roleNoNetMgr.Close() })
+	if _, err := roleNoNetMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "allow_network=false") {
+		t.Fatalf("expected role allow_network refusal, got %v", err)
+	}
+
+	// Missing api_key_env and empty BaseEnv override fail closed without leaking secrets.
+	t.Setenv("TEST_SCOUT_API_KEY", "host-secret-must-not-be-used")
+	emptyKeyMgr, err := NewManager(Options{
+		Config:  baseCfg,
+		Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "   "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = emptyKeyMgr.Close() })
+	if _, err := emptyKeyMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "TEST_SCOUT_API_KEY") || strings.Contains(err.Error(), "host-secret") {
+		t.Fatalf("expected empty api_key_env refusal without secret leak, got %v", err)
+	}
+
+	unsetCfg := baseCfg
+	unsetRole := unsetCfg.Roles["scout"]
+	unsetRole.APIKeyEnv = "UNSET_SCOUT_KEY_FOR_TEST"
+	unsetCfg.Roles = map[string]config.RoleConfig{"scout": unsetRole}
+	unsetKeyMgr, err := NewManager(Options{
+		Config: unsetCfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unsetKeyMgr.Close() })
+	if _, err := unsetKeyMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "UNSET_SCOUT_KEY_FOR_TEST") {
+		t.Fatalf("expected unset api_key_env refusal, got %v", err)
+	}
+
+	// Direct struct literal with Readonly=false fails closed.
+	rwCfg := baseCfg
+	rwRole := rwCfg.Roles["scout"]
+	rwRole.Readonly = false
+	rwCfg.Roles = map[string]config.RoleConfig{"scout": rwRole}
+	rwMgr, err := NewManager(Options{
+		Config:  rwCfg,
+		Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rwMgr.Close() })
+	if _, err := rwMgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "readonly") {
+		t.Fatalf("expected readonly refusal, got %v", err)
 	}
 }
 

@@ -405,6 +405,75 @@ func TestParseAndLoadFileOversized(t *testing.T) {
 	}
 }
 
+func TestParseScoutBackend(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+		"roles": {
+			"oa": {
+				"backend": "scout",
+				"provider": "openai",
+				"model": "example-scout",
+				"base_url": "https://api.example.test/v1/",
+				"api_key_env": "EXAMPLE_API_KEY"
+			},
+			"an": {
+				"backend": "scout",
+				"api_family": "anthropic",
+				"model": "example-claude",
+				"base_url": "http://127.0.0.1:8080",
+				"tools": ["read", "grep"],
+				"max_turns": 8,
+				"max_heap_mb": 128
+			}
+		}
+	}`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() scout error = %v", err)
+	}
+	oa := cfg.Roles["oa"]
+	if oa.APIFamily != "openai" || !oa.Readonly || oa.MaxHeapMB != DefaultScoutMaxHeapMB || oa.MaxTurns != DefaultScoutMaxTurns {
+		t.Fatalf("unexpected openai scout defaults: %+v", oa)
+	}
+	if oa.BaseURL != "https://api.example.test/v1" || len(oa.Tools) != 4 {
+		t.Fatalf("unexpected openai scout fields: %+v", oa)
+	}
+	an := cfg.Roles["an"]
+	if an.APIFamily != "anthropic" || !an.Readonly || an.MaxTurns != 8 || an.MaxHeapMB != 128 || len(an.Tools) != 2 {
+		t.Fatalf("unexpected anthropic scout fields: %+v", an)
+	}
+
+	rejects := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"readonly false", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","readonly":false}}}`, "readonly must be true"},
+		{"remote http", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"http://api.example.test/v1"}}}`, "https"},
+		{"embedded userinfo", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://user:pass@api.example.test/v1"}}}`, "userinfo"},
+		{"disallowed tool bash", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","tools":["bash"]}}}`, "forbidden"},
+		{"disallowed tool write", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","tools":["read","write"]}}}`, "forbidden"},
+		{"missing model", `{"roles":{"s":{"backend":"scout","api_family":"openai","base_url":"https://api.example.test/v1"}}}`, "model is required"},
+		{"missing base_url", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m"}}}`, "base_url is required"},
+		{"missing api_family", `{"roles":{"s":{"backend":"scout","provider":"custom","model":"m","base_url":"https://api.example.test/v1"}}}`, "api_family is required"},
+		{"command forbidden on scout", `{"roles":{"s":{"backend":"scout","command":["/bin/sh"],"api_family":"openai","model":"m","base_url":"https://api.example.test/v1"}}}`, "command is forbidden"},
+		{"raw api_key rejected", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","api_key":"secret"}}}`, "decode role"},
+		{"max_turns too high", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","max_turns":65}}}`, "<= 64"},
+		{"negative max_turns", `{"roles":{"s":{"backend":"scout","api_family":"openai","model":"m","base_url":"https://api.example.test/v1","max_turns":-1}}}`, "negative"},
+		{"api_family on pi rejected", `{"roles":{"p":{"backend":"pi","api_family":"openai"}}}`, "only valid for backend"},
+		{"base_url on command rejected", `{"roles":{"c":{"backend":"command","command":["/bin/true"],"base_url":"https://api.example.test/v1"}}}`, "only valid for backend"},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.raw))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err=%v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseSandboxDefaults(t *testing.T) {
 	t.Parallel()
 

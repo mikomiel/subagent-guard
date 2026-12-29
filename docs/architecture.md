@@ -9,9 +9,10 @@ unbounded memory growth or orphaned process trees.
 > `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement,
 > ephemeral role staging, single-writer exclusion locks (`internal/sandbox`),
 > generic lifecycle hooks (`internal/hooks`), the stdio MCP server
-> (`internal/mcpserver`), and CLI subcommands (`run`, `continue`, `status`,
-> `unlock`, `mcp`, `version`) are implemented. The full Pi extension ships
-> separately.
+> (`internal/mcpserver`), the optional pure-Go read-only `scout` backend
+> (`internal/scout`), and CLI subcommands (`run`, `continue`, `status`,
+> `unlock`, `mcp`, `version`) are implemented. The Pi extension lives in
+> `integrations/pi/`.
 
 ## Entrypoints
 
@@ -138,9 +139,21 @@ failing `post_exit` forces `state = "failed"` and `teardown_held = true`. On
 unproven exit, `post_exit` is skipped with `"held_unproven_exit"` and the
 writer lock remains held.
 
-## Planned Pi integration
+## Pure-Go read-only `scout` backend (`internal/scout`)
+
+Roles configured with `backend: "scout"` run in-process without spawning a
+Node.js/Pi subprocess, Bubblewrap, `systemd-run`, or `WrapCommand`. They
+validate workdirs with `sandbox.Planner.ValidateWorkdir`, require effective
+network access and non-empty `api_key_env` when configured, enforce read-only
+access through `os.Root` (`read`, `grep`, `find`, `ls`; blocking traversal,
+`.git`, and symlinks), refuse HTTP redirects (`http.ErrUseLastResponse`), emit
+NDJSON events directly into `runner.StreamReducer`, persist atomic `0600` JSONL
+sessions (`<= 8 MiB`) for `continue`, run `pre_start`/`post_exit` hooks, and
+report `sandbox.confinement: "os.Root"`. See [docs/scout.md](scout.md).
+
+## Pi integration
 
 - **Pi integration (`integrations/pi/`)**: Zero-dependency ES module package
-  (`subagent-guard-pi`) containing `extensions/index.js` and
+  (`subagent-guard-pi`) containing `extensions/index.js`, `lib/*.js`, and
   `skills/subagent-workflow/SKILL.md`, tested with `node --test` and packed
   by `scripts/pack_pi.py` into `subagent-guard-pi-<version>.tgz`.

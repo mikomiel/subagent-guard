@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mikomiel/subagent-guard/internal/config"
@@ -22,6 +23,7 @@ import (
 	"github.com/mikomiel/subagent-guard/internal/memguard"
 	"github.com/mikomiel/subagent-guard/internal/procgroup"
 	"github.com/mikomiel/subagent-guard/internal/sandbox"
+	"github.com/mikomiel/subagent-guard/internal/scout"
 )
 
 const (
@@ -199,13 +201,14 @@ func BuildPiArgv(role config.RoleConfig, sessionPath, prompt string) []string {
 }
 
 type managedRun struct {
-	mu         sync.Mutex
-	snap       JobSnapshot
-	persistErr error
-	reducer    *StreamReducer
-	cancel     context.CancelFunc
-	done       chan struct{}
-	active     bool
+	mu            sync.Mutex
+	snap          JobSnapshot
+	persistErr    error
+	reducer       *StreamReducer
+	cancel        context.CancelFunc
+	stopRequested atomic.Bool
+	done          chan struct{}
+	active        bool
 }
 
 // Manager supervises concurrent worker runs with memory and slot bounds.
@@ -343,8 +346,11 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	if err != nil {
 		return JobSnapshot{}, err
 	}
-	if role.Backend == "pi" && strings.TrimSpace(req.Prompt) == "" {
-		return JobSnapshot{}, errors.New("prompt is required for pi backend")
+	if (role.Backend == "pi" || role.Backend == "scout") && strings.TrimSpace(req.Prompt) == "" {
+		return JobSnapshot{}, fmt.Errorf("prompt is required for %s backend", role.Backend)
+	}
+	if role.Backend == "scout" && !role.Readonly {
+		return JobSnapshot{}, errors.New("scout backend must be readonly")
 	}
 
 	availMB, err := m.reserveSlotAndMemory(ctx, role.MaxHeapMB, req.WaitMemory)
@@ -428,81 +434,132 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		return JobSnapshot{}, fmt.Errorf("create stderr log: %w", err)
 	}
 
-	var argv []string
-	if role.Backend == "pi" {
-		argv = BuildPiArgv(role, sessionPath, req.Prompt)
-	} else {
-		argv = slices.Clone(role.Command)
-	}
-
-	spec := LaunchSpec{
-		RunID:       runID,
-		RoleName:    req.Role,
-		Role:        role,
-		Workdir:     workdir,
-		RunDir:      runDir,
-		SessionPath: sessionPath,
-		Argv:        argv,
-		Env:         m.buildEnv(tmpDir, role.MaxHeapMB),
-		Readonly:    role.Readonly,
-	}
-
-	sandboxDiag := SandboxDiag{
-		Enabled:     m.cfg.Sandbox.Enabled,
-		Confinement: "none",
-		Readonly:    role.Readonly,
-	}
-	if m.cfg.Sandbox.Enabled {
-		plan, perr := m.planner.Plan(sandbox.PlanRequest{
-			Sandbox:    m.cfg.Sandbox,
-			Role:       role,
-			Workdir:    workdir,
-			StateDir:   m.stateDir,
-			RunDir:     runDir,
-			StageDir:   stageDir,
-			ChildDir:   childDir,
-			WorkerArgv: spec.Argv,
-			HostEnv:    m.buildHostEnvForSandbox(),
-		})
+	var (
+		argv        []string
+		spec        LaunchSpec
+		sandboxDiag SandboxDiag
+		cleanup     func() error
+		scoutReq    *scout.Request
+	)
+	if role.Backend == "scout" {
+		canonWork, perr := m.planner.ValidateWorkdir(workdir, m.stateDir, stageDir, childDir, m.cfg.Sandbox.AllowedWorkdirRoots)
 		if perr != nil {
 			_ = outFile.Close()
 			_ = errFile.Close()
 			return JobSnapshot{}, perr
 		}
-		spec.Argv = plan.Argv
-		spec.Workdir = plan.Workdir
+		effectiveAllowNet := m.cfg.Sandbox.AllowNetwork
+		if role.AllowNetwork != nil {
+			effectiveAllowNet = *role.AllowNetwork
+		}
+		if (role.AllowNetwork != nil && !*role.AllowNetwork) || (m.cfg.Sandbox.Enabled && !effectiveAllowNet) {
+			_ = outFile.Close()
+			_ = errFile.Close()
+			return JobSnapshot{}, fmt.Errorf("scout backend requires network access (allow_network=false for role %q)", req.Role)
+		}
+		apiKey, kerr := m.resolveScoutAPIKey(role.APIKeyEnv)
+		if kerr != nil {
+			_ = outFile.Close()
+			_ = errFile.Close()
+			return JobSnapshot{}, kerr
+		}
+		spec = LaunchSpec{
+			RunID:       runID,
+			RoleName:    req.Role,
+			Role:        role,
+			Workdir:     canonWork,
+			RunDir:      runDir,
+			SessionPath: sessionPath,
+			Readonly:    true,
+		}
 		sandboxDiag = SandboxDiag{
 			Enabled:      true,
-			Confinement:  "bwrap",
-			Readonly:     role.Readonly,
-			AllowNetwork: plan.AllowNetwork,
+			Confinement:  "os.Root",
+			Readonly:     true,
+			AllowNetwork: true,
 		}
-	}
+		scoutReq = &scout.Request{
+			Role:        role,
+			Workdir:     canonWork,
+			Prompt:      req.Prompt,
+			SessionPath: sessionPath,
+			APIKey:      apiKey,
+		}
+	} else {
+		if role.Backend == "pi" {
+			argv = BuildPiArgv(role, sessionPath, req.Prompt)
+		} else {
+			argv = slices.Clone(role.Command)
+		}
 
-	// Apply systemd-run cgroup MemoryMax strictly outside Bubblewrap.
-	if m.cfg.CgroupMemoryMax {
-		spec.Argv = memguard.WrapCgroupMemoryMax(spec.Argv, role.MaxHeapMB)
-	}
+		spec = LaunchSpec{
+			RunID:       runID,
+			RoleName:    req.Role,
+			Role:        role,
+			Workdir:     workdir,
+			RunDir:      runDir,
+			SessionPath: sessionPath,
+			Argv:        argv,
+			Env:         m.buildEnv(tmpDir, role.MaxHeapMB),
+			Readonly:    role.Readonly,
+		}
 
-	var cleanup func() error
-	if m.opts.WrapCommand != nil {
-		spec, cleanup, err = m.opts.WrapCommand(ctx, spec)
-		if err != nil {
+		sandboxDiag = SandboxDiag{
+			Enabled:     m.cfg.Sandbox.Enabled,
+			Confinement: "none",
+			Readonly:    role.Readonly,
+		}
+		if m.cfg.Sandbox.Enabled {
+			plan, perr := m.planner.Plan(sandbox.PlanRequest{
+				Sandbox:    m.cfg.Sandbox,
+				Role:       role,
+				Workdir:    workdir,
+				StateDir:   m.stateDir,
+				RunDir:     runDir,
+				StageDir:   stageDir,
+				ChildDir:   childDir,
+				WorkerArgv: spec.Argv,
+				HostEnv:    m.buildHostEnvForSandbox(),
+			})
+			if perr != nil {
+				_ = outFile.Close()
+				_ = errFile.Close()
+				return JobSnapshot{}, perr
+			}
+			spec.Argv = plan.Argv
+			spec.Workdir = plan.Workdir
+			sandboxDiag = SandboxDiag{
+				Enabled:      true,
+				Confinement:  "bwrap",
+				Readonly:     role.Readonly,
+				AllowNetwork: plan.AllowNetwork,
+			}
+		}
+
+		// Apply systemd-run cgroup MemoryMax strictly outside Bubblewrap.
+		if m.cfg.CgroupMemoryMax {
+			spec.Argv = memguard.WrapCgroupMemoryMax(spec.Argv, role.MaxHeapMB)
+		}
+
+		if m.opts.WrapCommand != nil {
+			spec, cleanup, err = m.opts.WrapCommand(ctx, spec)
+			if err != nil {
+				if cleanup != nil {
+					_ = cleanup()
+				}
+				_ = outFile.Close()
+				_ = errFile.Close()
+				return JobSnapshot{}, fmt.Errorf("wrap command: %w", err)
+			}
+		}
+		if len(spec.Argv) == 0 || strings.TrimSpace(spec.Argv[0]) == "" {
 			if cleanup != nil {
 				_ = cleanup()
 			}
 			_ = outFile.Close()
 			_ = errFile.Close()
-			return JobSnapshot{}, fmt.Errorf("wrap command: %w", err)
+			return JobSnapshot{}, errors.New("wrapped command argv is empty")
 		}
-	}
-	if len(spec.Argv) == 0 || strings.TrimSpace(spec.Argv[0]) == "" {
-		if cleanup != nil {
-			_ = cleanup()
-		}
-		_ = outFile.Close()
-		_ = errFile.Close()
-		return JobSnapshot{}, errors.New("wrapped command argv is empty")
 	}
 
 	preStartStatus, preStartErr := m.hookRunner.RunPreStart(ctx, hooks.PreStartEvent{
@@ -583,15 +640,36 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	m.wg.Add(1)
 	m.mu.Unlock()
 
+	if scoutReq != nil {
+		scoutReq.EventWriter = reducer
+	}
 	grace := time.Duration(m.cfg.GracePeriodMS) * time.Millisecond
-	go m.execute(runCtx, mr, spec, baseline, outFile, errFile, stderrWriter, lockHandle, stageCleanup, cleanup, grace)
+	go m.execute(runCtx, mr, spec, scoutReq, baseline, outFile, errFile, stderrWriter, lockHandle, stageCleanup, cleanup, grace)
 	return mr.snapshot(), nil
+}
+
+func (m *Manager) resolveScoutAPIKey(envName string) (string, error) {
+	if envName == "" {
+		return "", nil
+	}
+	if val, ok := m.opts.BaseEnv[envName]; ok {
+		if strings.TrimSpace(val) == "" {
+			return "", fmt.Errorf("scout api_key_env %q is empty", envName)
+		}
+		return val, nil
+	}
+	val, ok := os.LookupEnv(envName)
+	if !ok || strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("scout api_key_env %q is not set", envName)
+	}
+	return val, nil
 }
 
 func (m *Manager) execute(
 	runCtx context.Context,
 	mr *managedRun,
 	spec LaunchSpec,
+	scoutReq *scout.Request,
 	baseline WorkspaceDiff,
 	outFile *os.File,
 	errFile *os.File,
@@ -730,6 +808,19 @@ func (m *Manager) execute(
 		mr.active = false
 		mr.mu.Unlock()
 	}()
+
+	if scoutReq != nil {
+		runErr = scout.Run(runCtx, *scoutReq)
+		switch {
+		case mr.stopRequested.Load():
+			res = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitProven, Stopped: true}
+		case runErr != nil:
+			res = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitProven}
+		default:
+			res = procgroup.Result{ExitCode: 0, ExitState: procgroup.ExitProven}
+		}
+		return
+	}
 
 	cmd := exec.CommandContext(runCtx, spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Workdir
@@ -929,6 +1020,7 @@ func (m *Manager) Stop(runID string) (JobSnapshot, error) {
 		}
 		return snap, nil
 	}
+	mr.stopRequested.Store(true)
 	mr.cancel()
 	<-mr.done
 	return mr.snapshot(), mr.persistFailure()
@@ -937,14 +1029,15 @@ func (m *Manager) Stop(runID string) (JobSnapshot, error) {
 // Close cancels all active runs, waits for their goroutines, and releases held locks.
 func (m *Manager) Close() error {
 	m.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(m.runs))
+	runs := make([]*managedRun, 0, len(m.runs))
 	for _, mr := range m.runs {
-		cancels = append(cancels, mr.cancel)
+		runs = append(runs, mr)
 	}
 	m.mu.Unlock()
 
-	for _, cancel := range cancels {
-		cancel()
+	for _, mr := range runs {
+		mr.stopRequested.Store(true)
+		mr.cancel()
 	}
 	m.wg.Wait()
 	return m.locker.Close()
