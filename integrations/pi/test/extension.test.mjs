@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import subagentGuard from "../extensions/index.js";
 import { loadOperatorConfig } from "../lib/config.js";
+import { createDeliveryController } from "../lib/delivery.js";
 import { isWithinDir, pathsOverlap } from "../lib/guard.js";
 
 function sleep(ms) {
@@ -1663,4 +1664,241 @@ setTimeout(() => {
   assert.notEqual(finalSolo.details.run_id, decoyId);
   assert.equal(finalSolo.details.worker_output.final_reply, "real:solo-check");
   await h3.emit("session_shutdown");
+});
+
+function makeDeliveryCtx(sessionId, leafId, branchIds = [leafId]) {
+  return {
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getLeafId: () => leafId,
+      getBranch: () => branchIds.map((id) => ({ id })),
+    },
+  };
+}
+
+function makeDeliveryRun(id, origin) {
+  return {
+    handleId: id,
+    role: "scout",
+    workdir: "/workspace/example",
+    state: "completed",
+    exitCode: 0,
+    exitState: "proven",
+    finalReply: `reply-${id}`,
+    origin,
+    wakeupRetired: false,
+  };
+}
+
+test("delivery controller retries transient sendMessage errors once without duplicates", async (t) => {
+  const sent = [];
+  let calls = 0;
+  let reentrantFlushResult = null;
+  let controller = null;
+  const pi = {
+    sendMessage(msg, opts) {
+      calls += 1;
+      if (calls === 1) {
+        reentrantFlushResult = controller.flush();
+        throw new Error("transient sendMessage failure");
+      }
+      sent.push({ msg, opts });
+    },
+  };
+
+  controller = createDeliveryController(pi, {
+    coalesceMs: 5,
+    retryBaseMs: 10,
+    maxRetryDelayMs: 40,
+    maxSendRetries: 3,
+  });
+  t.after(() => controller.close());
+
+  const ctx = makeDeliveryCtx("sess-1", "leaf-1");
+  controller.bindContext(ctx);
+  const run = makeDeliveryRun("run_retry_1", controller.captureOrigin(ctx));
+  controller.enqueueCompletion(run);
+
+  await waitFor(() => sent.length === 1, 1000, 5);
+  assert.equal(reentrantFlushResult, false, "ready run must be removed before sendMessage");
+  assert.equal(calls, 2);
+  assert.equal(controller.pendingCount(), 0);
+  assert.equal(sent[0].msg.details.runs.length, 1);
+  assert.match(sent[0].msg.content, /run_retry_1/);
+
+  await sleep(60);
+  assert.equal(calls, 2);
+  assert.equal(sent.length, 1);
+});
+
+test("delivery controller retries when pi.sendMessage is temporarily undefined", async (t) => {
+  const pi = {};
+  const controller = createDeliveryController(pi, {
+    coalesceMs: 5,
+    retryBaseMs: 15,
+    maxRetryDelayMs: 60,
+    maxSendRetries: 5,
+  });
+  t.after(() => controller.close());
+
+  const ctx = makeDeliveryCtx("sess-1", "leaf-1");
+  controller.bindContext(ctx);
+  const run = makeDeliveryRun("run_delayed_pi", controller.captureOrigin(ctx));
+  controller.enqueueCompletion(run);
+
+  await sleep(25);
+  assert.equal(controller.pendingCount(), 1, "unavailable sendMessage must retain pending run");
+
+  const sent = [];
+  pi.sendMessage = (msg, opts) => {
+    sent.push({ msg, opts });
+  };
+
+  await waitFor(() => sent.length === 1, 1000, 5);
+  assert.equal(controller.pendingCount(), 0);
+  assert.equal(sent[0].msg.details.runs.length, 1);
+  assert.match(sent[0].msg.content, /run_delayed_pi/);
+
+  await sleep(60);
+  assert.equal(sent.length, 1);
+});
+
+test("delivery controller bounds retries on permanently throwing sendMessage and clears timer on close", async (t) => {
+  let boundedCalls = 0;
+  const bounded = createDeliveryController(
+    {
+      sendMessage() {
+        boundedCalls += 1;
+        throw new Error("permanent sendMessage failure");
+      },
+    },
+    {
+      coalesceMs: 5,
+      retryBaseMs: 5,
+      maxRetryDelayMs: 15,
+      maxSendRetries: 3,
+    },
+  );
+  t.after(() => bounded.close());
+
+  const ctx = makeDeliveryCtx("sess-1", "leaf-1");
+  bounded.bindContext(ctx);
+  const run1 = makeDeliveryRun("run_bounded", bounded.captureOrigin(ctx));
+  bounded.enqueueCompletion(run1);
+
+  await waitFor(() => boundedCalls === 4, 1000, 5);
+  await sleep(80);
+  assert.equal(boundedCalls, 4, "must stop after 1 initial attempt + maxSendRetries");
+  assert.equal(bounded.pendingCount(), 1, "exhausted run remains queued for next lifecycle trigger");
+  bounded.close();
+  assert.equal(bounded.pendingCount(), 0);
+  assert.equal(run1.wakeupRetired, true);
+
+  let closedCalls = 0;
+  const closable = createDeliveryController(
+    {
+      sendMessage() {
+        closedCalls += 1;
+        throw new Error("transient failure before close");
+      },
+    },
+    {
+      coalesceMs: 5,
+      retryBaseMs: 50,
+      maxRetryDelayMs: 100,
+      maxSendRetries: 5,
+    },
+  );
+  t.after(() => closable.close());
+
+  closable.bindContext(ctx);
+  const run2 = makeDeliveryRun("run_close_cancel", closable.captureOrigin(ctx));
+  closable.enqueueCompletion(run2);
+
+  await waitFor(() => closedCalls === 1, 1000, 5);
+  closable.close();
+  assert.equal(closable.pendingCount(), 0);
+  assert.equal(run2.wakeupRetired, true);
+
+  await sleep(110);
+  assert.equal(closedCalls, 1, "close must cancel armed retry timer");
+});
+
+test("delivery controller retires pending retries on session switch and tree branch change", async (t) => {
+  // Case 1: session switch while retry timer is armed.
+  let sessionCalls = 0;
+  const sessionSent = [];
+  const cSession = createDeliveryController(
+    {
+      sendMessage(msg, opts) {
+        sessionCalls += 1;
+        if (sessionCalls === 1) {
+          throw new Error("fail before session switch");
+        }
+        sessionSent.push({ msg, opts });
+      },
+    },
+    {
+      coalesceMs: 5,
+      retryBaseMs: 40,
+      maxRetryDelayMs: 80,
+      maxSendRetries: 5,
+    },
+  );
+  t.after(() => cSession.close());
+
+  const ctxA = makeDeliveryCtx("sess-a", "leaf-1");
+  const ctxB = makeDeliveryCtx("sess-b", "leaf-1");
+  cSession.bindContext(ctxA);
+  const runA = makeDeliveryRun("run_old_session", cSession.captureOrigin(ctxA));
+  cSession.enqueueCompletion(runA);
+
+  await waitFor(() => sessionCalls === 1, 1000, 5);
+  const switched = cSession.handleSessionStart(ctxB);
+  assert.equal(switched.sessionChanged, true);
+  assert.equal(runA.wakeupRetired, true);
+  assert.equal(cSession.pendingCount(), 0);
+
+  await sleep(90);
+  assert.equal(sessionCalls, 1);
+  assert.equal(sessionSent.length, 0);
+  assert.equal(cSession.flush(), false);
+  assert.equal(sessionSent.length, 0);
+
+  // Case 2: tree branch change while retry timer is armed.
+  let treeCalls = 0;
+  const treeSent = [];
+  const cTree = createDeliveryController(
+    {
+      sendMessage(msg, opts) {
+        treeCalls += 1;
+        if (treeCalls === 1) {
+          throw new Error("fail before branch change");
+        }
+        treeSent.push({ msg, opts });
+      },
+    },
+    {
+      coalesceMs: 5,
+      retryBaseMs: 40,
+      maxRetryDelayMs: 80,
+      maxSendRetries: 5,
+    },
+  );
+  t.after(() => cTree.close());
+
+  const ctxBranchA = makeDeliveryCtx("sess-1", "leaf-a");
+  const ctxBranchB = makeDeliveryCtx("sess-1", "leaf-b");
+  cTree.bindContext(ctxBranchA);
+  const runBranchA = makeDeliveryRun("run_old_branch", cTree.captureOrigin(ctxBranchA));
+  cTree.enqueueCompletion(runBranchA);
+
+  await waitFor(() => treeCalls === 1, 1000, 5);
+  cTree.resolveTree(ctxBranchB, [runBranchA]);
+  assert.equal(runBranchA.wakeupRetired, true);
+  assert.equal(cTree.pendingCount(), 0);
+
+  await sleep(90);
+  assert.equal(treeCalls, 1);
+  assert.equal(treeSent.length, 0);
 });

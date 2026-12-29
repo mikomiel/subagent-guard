@@ -547,6 +547,337 @@ func TestObserveWorkspaceDisablesUntrustedGitCommands(t *testing.T) {
 	}
 }
 
+func initTestGitRepo(t *testing.T) (string, func(args ...string)) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not in PATH")
+	}
+	repo := t.TempDir()
+	home := t.TempDir()
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "HOME="+home)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitPath, args...)
+		cmd.Dir = repo
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	return repo, runGit
+}
+
+func TestDiffWorkspaceDetectsFurtherEditsToDirtyFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same-length edit to already-dirty tracked file", func(t *testing.T) {
+		t.Parallel()
+		repo, runGit := initTestGitRepo(t)
+		example := filepath.Join(repo, "example.txt")
+		if err := os.WriteFile(example, []byte("base01\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "example.txt")
+		runGit("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+
+		if err := os.WriteFile(example, []byte("dirty1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := ObserveWorkspace(context.Background(), repo)
+		if err := os.WriteFile(example, []byte("dirty2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		after := ObserveWorkspace(context.Background(), repo)
+		diff := DiffWorkspace(before, after)
+
+		if !diff.GitRepo || diff.ObservationError != "" {
+			t.Fatalf("unexpected diff metadata: %+v", diff)
+		}
+		if diff.DiffStat == "" {
+			t.Fatalf("expected non-empty DiffStat, got %+v", diff)
+		}
+		if !reflect.DeepEqual(diff.ChangedPaths, []string{"example.txt"}) {
+			t.Fatalf("ChangedPaths = %#v, want []string{\"example.txt\"} (DiffStat=%q)", diff.ChangedPaths, diff.DiffStat)
+		}
+		rawJSON, err := json.Marshal(diff)
+		if err != nil {
+			t.Fatalf("json.Marshal(diff): %v", err)
+		}
+		if strings.Contains(string(rawJSON), "fingerprint") {
+			t.Fatalf("WorkspaceDiff JSON leaked fingerprints: %s", string(rawJSON))
+		}
+	})
+
+	t.Run("tracks dirty edits staging reverts and excludes unchanged dirty files", func(t *testing.T) {
+		t.Parallel()
+		repo, runGit := initTestGitRepo(t)
+		files := map[string]string{
+			"example.txt":         "base01\n",
+			"unchanged-dirty.txt": "keep-a\n",
+			"stage-me.txt":        "stage1\n",
+			"revert-me.txt":       "rev-v1\n",
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGit("add", ".")
+		runGit("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+
+		dirtyBefore := map[string]string{
+			"example.txt":             "dirty1\n",
+			"unchanged-dirty.txt":     "keep-b\n",
+			"unchanged-untracked.txt": "stay\n",
+			"dirty-untracked.txt":     "ut1\n",
+			"stage-me.txt":            "stage2\n",
+			"revert-me.txt":           "rev-v2\n",
+		}
+		for name, body := range dirtyBefore {
+			if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		before := ObserveWorkspace(context.Background(), repo)
+		if before.ObservationError != "" {
+			t.Fatalf("before ObservationError = %q", before.ObservationError)
+		}
+
+		if err := os.WriteFile(filepath.Join(repo, "example.txt"), []byte("dirty2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "dirty-untracked.txt"), []byte("ut2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "new-untracked.txt"), []byte("new\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "new-staged.txt"), []byte("staged\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "stage-me.txt", "new-staged.txt")
+		runGit("checkout", "--", "revert-me.txt")
+
+		after := ObserveWorkspace(context.Background(), repo)
+		diff := DiffWorkspace(before, after)
+		want := []string{
+			"dirty-untracked.txt",
+			"example.txt",
+			"new-staged.txt",
+			"new-untracked.txt",
+			"revert-me.txt",
+			"stage-me.txt",
+		}
+		if !diff.GitRepo || diff.ObservationError != "" {
+			t.Fatalf("unexpected diff metadata: %+v", diff)
+		}
+		if !reflect.DeepEqual(diff.ChangedPaths, want) {
+			t.Fatalf("ChangedPaths = %#v, want %#v", diff.ChangedPaths, want)
+		}
+	})
+
+	t.Run("subdirectory workdir mode change and fallback", func(t *testing.T) {
+		t.Parallel()
+		repo, runGit := initTestGitRepo(t)
+		sub := filepath.Join(repo, "sub", "dir")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		inside := filepath.Join(sub, "inside.txt")
+		outside := filepath.Join(repo, "outside.txt")
+		modeFile := filepath.Join(repo, "mode.sh")
+		if err := os.WriteFile(inside, []byte("in-v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, []byte("out-1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(modeFile, []byte("#!/bin/sh\necho ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+
+		if err := os.WriteFile(inside, []byte("in-v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, []byte("out-2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := ObserveWorkspace(context.Background(), sub)
+
+		if err := os.WriteFile(inside, []byte("in-v3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, []byte("out-3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(modeFile, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		after := ObserveWorkspace(context.Background(), sub)
+		diff := DiffWorkspace(before, after)
+		want := []string{"mode.sh", "outside.txt", "sub/dir/inside.txt"}
+		if !diff.GitRepo || diff.ObservationError != "" || !reflect.DeepEqual(diff.ChangedPaths, want) {
+			t.Fatalf("subdir diff = %+v, want paths %#v", diff, want)
+		}
+
+		// Direct struct construction without fingerprints preserves path-set fallback.
+		fb := DiffWorkspace(
+			WorkspaceDiff{GitRepo: true, ChangedPaths: []string{"a.txt"}},
+			WorkspaceDiff{GitRepo: true, ChangedPaths: []string{"a.txt", "b.txt"}},
+		)
+		if !reflect.DeepEqual(fb.ChangedPaths, []string{"b.txt"}) {
+			t.Fatalf("fallback ChangedPaths = %#v, want []string{\"b.txt\"}", fb.ChangedPaths)
+		}
+	})
+
+	t.Run("unborn HEAD staged and unstaged changes", func(t *testing.T) {
+		t.Parallel()
+		repo, runGit := initTestGitRepo(t)
+		staged := filepath.Join(repo, "staged.txt")
+		untracked := filepath.Join(repo, "untracked.txt")
+		if err := os.WriteFile(staged, []byte("s-v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(untracked, []byte("u-v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "staged.txt")
+
+		before := ObserveWorkspace(context.Background(), repo)
+		if !before.GitRepo || before.ObservationError != "" {
+			t.Fatalf("unborn before = %+v", before)
+		}
+
+		if err := os.WriteFile(staged, []byte("s-v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "staged.txt")
+		if err := os.WriteFile(untracked, []byte("u-v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		after := ObserveWorkspace(context.Background(), repo)
+		diff := DiffWorkspace(before, after)
+		want := []string{"staged.txt", "untracked.txt"}
+		if !diff.GitRepo || diff.ObservationError != "" || !reflect.DeepEqual(diff.ChangedPaths, want) {
+			t.Fatalf("unborn diff = %+v, want paths %#v", diff, want)
+		}
+	})
+
+	t.Run("symlinks special files untrusted textconv and sparse budget", func(t *testing.T) {
+		t.Parallel()
+		repo, runGit := initTestGitRepo(t)
+		extDir := t.TempDir()
+		extFile := filepath.Join(extDir, "outside.txt")
+		if err := os.WriteFile(extFile, []byte("ext-1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(extDir, "textconv-ran")
+		textconvHook := filepath.Join(extDir, "textconv.sh")
+		if err := os.WriteFile(textconvHook, []byte("#!/bin/sh\ntouch "+marker+"\ncat \"$1\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.txt diff=evil\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "old.txt"), []byte("move-1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/workspace/example/missing-a", filepath.Join(repo, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".gitattributes", "old.txt", "dangling")
+		runGit("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+		runGit("config", "diff.evil.textconv", textconvHook)
+		runGit("config", "diff.renames", "true")
+
+		if err := os.Symlink(extFile, filepath.Join(repo, "extlink")); err != nil {
+			t.Fatal(err)
+		}
+		runGit("mv", "old.txt", "new.txt")
+		if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("move-2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(repo, "pipe.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+
+		before := ObserveWorkspace(context.Background(), repo)
+		if before.ObservationError != "" {
+			t.Fatalf("before ObservationError = %q", before.ObservationError)
+		}
+		// Modifying an external symlink target must not be followed or reported.
+		if err := os.WriteFile(extFile, []byte("ext-2-longer\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("move-3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(repo, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/workspace/example/missing-b", filepath.Join(repo, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		after := ObserveWorkspace(context.Background(), repo)
+		diff := DiffWorkspace(before, after)
+		want := []string{"dangling", "new.txt"}
+		if !diff.GitRepo || diff.ObservationError != "" || !reflect.DeepEqual(diff.ChangedPaths, want) {
+			t.Fatalf("symlink/rename diff = %+v, want paths %#v", diff, want)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("untrusted textconv ran (marker err=%v)", err)
+		}
+
+		// Sparse file exceeding per-file byte cap uses bounded head+metadata fallback.
+		sparse := filepath.Join(repo, "big.bin")
+		f, err := os.Create(sparse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("head-1")); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Truncate(9 << 20); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bigBefore := ObserveWorkspace(context.Background(), repo)
+		if bigBefore.ObservationError == "" {
+			t.Fatal("expected ObservationError noting fingerprint byte budget exceeded")
+		}
+		f, err = os.OpenFile(sparse, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte("head-2"), 0); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bigAfter := ObserveWorkspace(context.Background(), repo)
+		bigDiff := DiffWorkspace(bigBefore, bigAfter)
+		if !slices.Contains(bigDiff.ChangedPaths, "big.bin") {
+			t.Fatalf("expected big.bin in ChangedPaths, got %+v", bigDiff)
+		}
+	})
+}
+
 func TestManagerInvalidUTF8PersistsAndResumes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires POSIX shell")
@@ -1865,6 +2196,326 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 	if _, err := os.Stat(inspectedStageDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stage dir %q still exists after teardown: err=%v", inspectedStageDir, err)
 	}
+}
+
+func TestManagerTimeoutStateClassification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	newPostExitHook := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		dumpPath := filepath.Join(dir, "post-exit.json")
+		hookPath := filepath.Join(dir, "post-exit.sh")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\ncat > \""+dumpPath+"\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return hookPath, dumpPath
+	}
+
+	readPostExitEvent := func(t *testing.T, dumpPath string) hooks.PostExitEvent {
+		t.Helper()
+		data, err := os.ReadFile(dumpPath)
+		if err != nil {
+			t.Fatalf("read post_exit payload: %v", err)
+		}
+		var ev hooks.PostExitEvent
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("decode post_exit payload %q: %v", string(data), err)
+		}
+		return ev
+	}
+
+	t.Run("command_timeout", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"sleeper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "sleep 5"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  1,
+					},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "sleeper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("RunSync error = %v", err)
+		}
+		if snap.State != StateFailed || snap.Stopped || snap.ExitState != procgroup.ExitProven {
+			t.Fatalf("command timeout snapshot = state=%q stopped=%t exit_state=%q exit_code=%d error=%q; want failed/false/proven",
+				snap.State, snap.Stopped, snap.ExitState, snap.ExitCode, snap.Error)
+		}
+		if !strings.Contains(snap.Error, "timed out after 1s") || !strings.Contains(snap.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("command timeout error = %q, want timeout + deadline exceeded", snap.Error)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateFailed || ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("command timeout post_exit event = state=%q stopped=%t exit_state=%q; want failed/false/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("command_timeout_traps_term_exits_zero", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"trapper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "trap 'exit 0' TERM; sleep 5 & wait"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  1,
+					},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "trapper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("RunSync error = %v", err)
+		}
+		if snap.ExitCode != 0 {
+			t.Fatalf("expected trapped TERM child to exit 0, got exit_code=%d state=%q stopped=%t error=%q",
+				snap.ExitCode, snap.State, snap.Stopped, snap.Error)
+		}
+		if snap.State != StateFailed || snap.Stopped || snap.ExitState != procgroup.ExitProven {
+			t.Fatalf("trapped timeout snapshot = state=%q stopped=%t exit_state=%q exit_code=%d error=%q; want failed/false/proven",
+				snap.State, snap.Stopped, snap.ExitState, snap.ExitCode, snap.Error)
+		}
+		if !strings.Contains(snap.Error, "timed out after 1s") || !strings.Contains(snap.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("trapped timeout error = %q, want timeout + deadline exceeded", snap.Error)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateFailed || ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("trapped timeout post_exit event = state=%q stopped=%t exit_state=%q; want failed/false/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("scout_timeout", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		entered := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Sandbox:        config.SandboxConfig{Enabled: true, AllowNetwork: true},
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"scout": {
+						Backend:   "scout",
+						APIFamily: "openai",
+						BaseURL:   srv.URL + "/v1",
+						Model:     "test-model",
+						APIKeyEnv: "TEST_SCOUT_API_KEY",
+						Readonly:  true,
+						Tools:     []string{"read"},
+						MaxHeapMB: 64,
+						MaxTurns:  4,
+						TimeoutS:  1,
+					},
+				},
+			},
+			Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "scout", Workdir: t.TempDir(), Prompt: "block-until-timeout"})
+		if err != nil {
+			t.Fatalf("RunSync error = %v", err)
+		}
+		select {
+		case <-entered:
+		default:
+			t.Fatal("scout timeout request never reached loopback server")
+		}
+		if snap.State != StateFailed || snap.Stopped || snap.ExitState != procgroup.ExitProven {
+			t.Fatalf("scout timeout snapshot = state=%q stopped=%t exit_state=%q exit_code=%d error=%q; want failed/false/proven",
+				snap.State, snap.Stopped, snap.ExitState, snap.ExitCode, snap.Error)
+		}
+		if !strings.Contains(snap.Error, "timed out after 1s") || !strings.Contains(snap.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("scout timeout error = %q (state=%q stopped=%t exit_state=%q), want timeout + deadline exceeded",
+				snap.Error, snap.State, snap.Stopped, snap.ExitState)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateFailed || ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("scout timeout post_exit event = state=%q stopped=%t exit_state=%q; want failed/false/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("command_explicit_stop", func(t *testing.T) {
+		t.Parallel()
+		hookPath, dumpPath := newPostExitHook(t)
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  1,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"sleeper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "sleep 10"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  15,
+					},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		run, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "sleeper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopped, err := mgr.Stop(run.RunID)
+		if err != nil || stopped.State != StateStopped || !stopped.Stopped || stopped.ExitState != procgroup.ExitProven {
+			t.Fatalf("Stop() = %+v err=%v", stopped, err)
+		}
+		ev := readPostExitEvent(t, dumpPath)
+		if ev.State != StateStopped || !ev.Stopped || ev.ExitState != procgroup.ExitProven {
+			t.Fatalf("explicit stop post_exit event = state=%q stopped=%t exit_state=%q; want stopped/true/proven",
+				ev.State, ev.Stopped, ev.ExitState)
+		}
+	})
+
+	t.Run("close_stops_command_and_scout", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:  2,
+				MinAvailableMB: 64,
+				MaxOutputBytes: 4096,
+				GracePeriodMS:  500,
+				StateDir:       t.TempDir(),
+				Roles: map[string]config.RoleConfig{
+					"sleeper": {
+						Backend:   "command",
+						Command:   []string{"/bin/sh", "-c", "sleep 10"},
+						Readonly:  true,
+						MaxHeapMB: 64,
+						TimeoutS:  15,
+					},
+					"scout": {
+						Backend:   "scout",
+						APIFamily: "openai",
+						BaseURL:   srv.URL + "/v1",
+						Model:     "test-model",
+						APIKeyEnv: "TEST_SCOUT_API_KEY",
+						Readonly:  true,
+						Tools:     []string{"read"},
+						MaxHeapMB: 64,
+						MaxTurns:  4,
+						TimeoutS:  15,
+					},
+				},
+			},
+			Guard:   &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			BaseEnv: map[string]string{"TEST_SCOUT_API_KEY": "test-scout-key"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmdRun, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "sleeper", Workdir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scoutRun, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: t.TempDir(), Prompt: "block-until-close"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("scout close request never reached loopback server")
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		for _, tc := range []struct {
+			name  string
+			runID string
+		}{
+			{name: "command", runID: cmdRun.RunID},
+			{name: "scout", runID: scoutRun.RunID},
+		} {
+			got, err := mgr.Status(tc.runID)
+			if err != nil || got.State != StateStopped || !got.Stopped || got.ExitState != procgroup.ExitProven {
+				t.Fatalf("Close() %s status = state=%q stopped=%t exit_state=%q err=%v; want stopped/true/proven",
+					tc.name, got.State, got.Stopped, got.ExitState, err)
+			}
+		}
+	})
 }
 
 func FuzzStreamReducer(f *testing.F) {

@@ -695,6 +695,7 @@ func (m *Manager) execute(
 		res       = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitUnproven}
 		runErr    error
 		cleanupEr error
+		timedOut  bool
 	)
 
 	defer func() {
@@ -717,7 +718,7 @@ func (m *Manager) execute(
 			state = StateUnproven
 		} else if res.Stopped {
 			state = StateStopped
-		} else if runErr == nil && res.ExitCode == 0 {
+		} else if !timedOut && runErr == nil && res.ExitCode == 0 {
 			state = StateCompleted
 		}
 
@@ -819,8 +820,13 @@ func (m *Manager) execute(
 
 	if scoutReq != nil {
 		runErr = scout.Run(runCtx, *scoutReq)
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		stopRequested := mr.stopRequested.Load()
 		switch {
-		case mr.stopRequested.Load():
+		case timedOut:
+			res = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitProven, Stopped: false}
+			runErr = wrapTimeoutError(spec.Role.TimeoutS, runErr)
+		case stopRequested && (runErr != nil || errors.Is(runCtx.Err(), context.Canceled)):
 			res = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitProven, Stopped: true}
 		case runErr != nil:
 			res = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitProven}
@@ -837,6 +843,25 @@ func (m *Manager) execute(
 	cmd.Stdout = mr.reducer
 	cmd.Stderr = stderrWriter
 	res, runErr = procgroup.Run(cmd, grace)
+	timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	stopRequested := mr.stopRequested.Load()
+	if timedOut {
+		res.Stopped = false
+		runErr = wrapTimeoutError(spec.Role.TimeoutS, runErr)
+	} else {
+		res.Stopped = stopRequested && (res.Stopped || runErr != nil)
+	}
+}
+
+func wrapTimeoutError(timeoutS int, err error) error {
+	switch {
+	case err == nil:
+		return fmt.Errorf("worker timed out after %ds: %w", timeoutS, context.DeadlineExceeded)
+	case !errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("worker timed out after %ds (%w): %v", timeoutS, context.DeadlineExceeded, err)
+	default:
+		return fmt.Errorf("worker timed out after %ds: %w", timeoutS, err)
+	}
 }
 
 func (m *Manager) reserveSlotAndMemory(ctx context.Context, reserveMB int, wait bool) (int, error) {

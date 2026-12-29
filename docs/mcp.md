@@ -44,6 +44,11 @@ by the worker:
 
 Clients should treat all fields under `worker_output` as untrusted data and
 rely on `supervisor_evidence` for exit provenance and file changes.
+`state: "stopped"` and `stopped: true` are reserved for explicit `subagent_stop`
+(`Stop` / `Close`) cancellation. When `timeout_s` expires first, `command`,
+`pi`, and `scout` runs settle as `state: "failed"` (or `"unproven"` if exit is
+unproven) with `stopped: false` and a timeout error wrapping
+`context.DeadlineExceeded`.
 
 ## Clearing durable unproven-exit holds
 

@@ -106,7 +106,9 @@ For local inference servers on the same host, loopback `http://127.0.0.1`,
   rejected on `pi` and `command` roles.
 - At runtime, `runner.Manager` fails closed if the role sets
   `allow_network: false`, if `sandbox.enabled` is `true` without effective
-  `allow_network: true`, or if `api_key_env` is unset or empty.
+  `allow_network: true`, or if `api_key_env` is configured (non-empty) and the
+  named environment variable is unset or empty. Omitting `api_key_env` permits
+  unauthenticated endpoints (such as local loopback servers).
 - `api_key_env` is resolved from `Options.BaseEnv` first (an explicit empty
   entry fails closed without falling back to host env), then process env.
 
@@ -139,9 +141,13 @@ Because `scout` runs in-process without Bubblewrap, `systemd-run`, or
   `sandbox: {"enabled": true, "confinement": "os.Root", "readonly": true, "allow_network": true}`.
 - **Cancellation and accounting**: `Stop` and `Close` cancel the run context
   and record `state: "stopped"`, `stopped: true`, `exit_state: "proven"`.
-  Exhausting `max_turns` returns `ErrMaxTurnsExceeded` (`state: "failed"`,
-  `exit_state: "proven"`). `pre_start` and `post_exit` hooks still execute with
-  `"backend": "scout"` and `"readonly": true`.
+  When `timeout_s` expires first, the run settles as `state: "failed"`,
+  `stopped: false`, `exit_state: "proven"` with a timeout error wrapping
+  `context.DeadlineExceeded` (`state: "stopped"` / `stopped: true` is
+  reserved for explicit `Stop`/`Close` cancellation across `command`, `pi`,
+  and `scout`). Exhausting `max_turns` returns `ErrMaxTurnsExceeded`
+  (`state: "failed"`, `exit_state: "proven"`). `pre_start` and `post_exit`
+  hooks still execute with `"backend": "scout"` and `"readonly": true`.
 
 ## Benchmark
 
