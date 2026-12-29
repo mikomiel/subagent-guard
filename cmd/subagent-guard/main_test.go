@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/mikomiel/subagent-guard/internal/buildinfo"
+	"github.com/mikomiel/subagent-guard/internal/runner"
 )
 
 func TestRun(t *testing.T) {
@@ -83,6 +88,24 @@ func TestRun(t *testing.T) {
 			wantCode:   2,
 			wantErrOut: true,
 		},
+		{
+			name:       "run missing required flags",
+			args:       []string{"run"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "continue missing required flags",
+			args:       []string{"continue", "--config", "x.json"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "status missing required flags",
+			args:       []string{"status"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -132,6 +155,102 @@ func TestRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunStatusContinueCLI(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux /proc/meminfo and POSIX shell")
+	}
+	t.Parallel()
+
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfgJSON := fmt.Sprintf(`{
+		"max_concurrent": 1,
+		"min_available_mb": 64,
+		"max_output_bytes": 4096,
+		"grace_period_ms": 500,
+		"state_dir": %q,
+		"roles": {
+			"echo": {
+				"backend": "command",
+				"command": ["/bin/sh", "-c", "echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":\"hello cli\"}}'"],
+				"max_heap_mb": 64,
+				"timeout_s": 10
+			},
+			"fail": {
+				"backend": "command",
+				"command": ["/bin/sh", "-c", "exit 3"],
+				"max_heap_mb": 64,
+				"timeout_s": 10
+			}
+		}
+	}`, stateDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := run(context.Background(), []string{
+		"run", "--config", cfgPath, "--role", "echo", "--workdir", workDir,
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("run echo = %d, stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var first runner.JobSnapshot
+	if err := json.Unmarshal(out.Bytes(), &first); err != nil {
+		t.Fatalf("unmarshal run output: %v (%q)", err, out.String())
+	}
+	if first.State != runner.StateCompleted || first.FinalReply != "hello cli" || first.ChangedPaths == nil {
+		t.Fatalf("unexpected run snapshot: %+v", first)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{"status", "--config", cfgPath, "--run-id", first.RunID}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("status = %d, stderr=%q", code, errBuf.String())
+	}
+	var statusSnap runner.JobSnapshot
+	if err := json.Unmarshal(out.Bytes(), &statusSnap); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if statusSnap.RunID != first.RunID || statusSnap.State != runner.StateCompleted {
+		t.Fatalf("unexpected status snapshot: %+v", statusSnap)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{"continue", "--config", cfgPath, "--run-id", first.RunID}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("continue = %d, stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var contSnap runner.JobSnapshot
+	if err := json.Unmarshal(out.Bytes(), &contSnap); err != nil {
+		t.Fatalf("unmarshal continue: %v", err)
+	}
+	if contSnap.ParentRunID != first.RunID || contSnap.State != runner.StateCompleted {
+		t.Fatalf("unexpected continue snapshot: %+v", contSnap)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{"run", "--config", cfgPath, "--role", "fail", "--workdir", workDir}, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("run fail = %d, want 1 (stdout=%q stderr=%q)", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{"status", "--config", cfgPath, "--run-id", "missing"}, &out, &errBuf)
+	if code != 1 || errBuf.Len() == 0 {
+		t.Fatalf("status missing = %d, stderr=%q", code, errBuf.String())
 	}
 }
 

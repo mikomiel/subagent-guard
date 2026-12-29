@@ -1,0 +1,381 @@
+package config
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseValidAndDefaults(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+		"roles": {
+			"scout": {
+				"backend": "pi",
+				"provider": "example",
+				"model": "example-model",
+				"effort": "low",
+				"readonly": true,
+				"tools": ["read", "grep_files", "find-1.0"]
+			},
+			"worker": {
+				"backend": "command",
+				"command": ["/bin/sh", "-c", "echo ok"],
+				"max_heap_mb": 256,
+				"timeout_s": 45
+			}
+		}
+	}`)
+
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.MaxConcurrent != DefaultMaxConcurrent {
+		t.Fatalf("MaxConcurrent = %d, want %d", cfg.MaxConcurrent, DefaultMaxConcurrent)
+	}
+	if cfg.MinAvailableMB != DefaultMinAvailableMB {
+		t.Fatalf("MinAvailableMB = %d, want %d", cfg.MinAvailableMB, DefaultMinAvailableMB)
+	}
+	if cfg.MaxOutputBytes != DefaultMaxOutputBytes {
+		t.Fatalf("MaxOutputBytes = %d, want %d", cfg.MaxOutputBytes, DefaultMaxOutputBytes)
+	}
+	if cfg.GracePeriodMS != DefaultGracePeriodMS {
+		t.Fatalf("GracePeriodMS = %d, want %d", cfg.GracePeriodMS, DefaultGracePeriodMS)
+	}
+	if cfg.CgroupMemoryMax {
+		t.Fatal("CgroupMemoryMax = true, want false")
+	}
+	if cfg.EffectiveStateDir() != DefaultStateDir() {
+		t.Fatalf("EffectiveStateDir() = %q, want %q", cfg.EffectiveStateDir(), DefaultStateDir())
+	}
+
+	scout := cfg.Roles["scout"]
+	if scout.MaxHeapMB != DefaultMaxHeapMB || scout.TimeoutS != DefaultTimeoutS || !scout.Readonly {
+		t.Fatalf("unexpected scout role: %+v", scout)
+	}
+	worker := cfg.Roles["worker"]
+	if worker.Backend != "command" || len(worker.Command) != 3 || worker.MaxHeapMB != 256 || worker.TimeoutS != 45 {
+		t.Fatalf("unexpected worker role: %+v", worker)
+	}
+}
+
+func TestParseZeroAppliesDefaults(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+		"max_concurrent": 0,
+		"min_available_mb": 0,
+		"max_output_bytes": 0,
+		"grace_period_ms": 0,
+		"roles": {
+			"runner": {
+				"backend": "pi",
+				"max_heap_mb": 0,
+				"timeout_s": 0
+			}
+		}
+	}`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.MaxConcurrent != DefaultMaxConcurrent || cfg.MinAvailableMB != DefaultMinAvailableMB ||
+		cfg.MaxOutputBytes != DefaultMaxOutputBytes || cfg.GracePeriodMS != DefaultGracePeriodMS {
+		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+	r := cfg.Roles["runner"]
+	if r.MaxHeapMB != DefaultMaxHeapMB || r.TimeoutS != DefaultTimeoutS {
+		t.Fatalf("role defaults not applied: %+v", r)
+	}
+}
+
+func TestParseRejections(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "empty input",
+			raw:  "",
+			want: "JSON object",
+		},
+		{
+			name: "null root",
+			raw:  "null",
+			want: "JSON object",
+		},
+		{
+			name: "array root",
+			raw:  "[]",
+			want: "JSON object",
+		},
+		{
+			name: "unknown top-level field",
+			raw:  `{"extra":true,"roles":{"a":{"backend":"pi"}}}`,
+			want: "decode config",
+		},
+		{
+			name: "unknown role field",
+			raw:  `{"roles":{"a":{"backend":"pi","nope":1}}}`,
+			want: "decode role",
+		},
+		{
+			name: "duplicate top-level key",
+			raw:  `{"max_concurrent":2,"max_concurrent":3,"roles":{"a":{"backend":"pi"}}}`,
+			want: "decode config",
+		},
+		{
+			name: "duplicate role key",
+			raw:  `{"roles":{"a":{"backend":"pi"},"a":{"backend":"pi"}}}`,
+			want: "duplicate object member name",
+		},
+		{
+			name: "missing roles",
+			raw:  `{}`,
+			want: "roles is required",
+		},
+		{
+			name: "empty roles",
+			raw:  `{"roles":{}}`,
+			want: "at least one role",
+		},
+		{
+			name: "null roles",
+			raw:  `{"roles":null}`,
+			want: "roles must not be null",
+		},
+		{
+			name: "null role entry",
+			raw:  `{"roles":{"a":null}}`,
+			want: "must be a JSON object",
+		},
+		{
+			name: "null max_concurrent",
+			raw:  `{"max_concurrent":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "max_concurrent must not be null",
+		},
+		{
+			name: "null min_available_mb",
+			raw:  `{"min_available_mb":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "min_available_mb must not be null",
+		},
+		{
+			name: "null max_heap_mb",
+			raw:  `{"roles":{"a":{"backend":"pi","max_heap_mb":null}}}`,
+			want: "max_heap_mb must not be null",
+		},
+		{
+			name: "null timeout_s",
+			raw:  `{"roles":{"a":{"backend":"pi","timeout_s":null}}}`,
+			want: "timeout_s must not be null",
+		},
+		{
+			name: "null state_dir",
+			raw:  `{"state_dir":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "state_dir must not be null",
+		},
+		{
+			name: "null cgroup_memory_max",
+			raw:  `{"cgroup_memory_max":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "cgroup_memory_max must not be null",
+		},
+		{
+			name: "negative max_concurrent",
+			raw:  `{"max_concurrent":-1,"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "negative min_available_mb",
+			raw:  `{"min_available_mb":-1,"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "negative max_output_bytes",
+			raw:  `{"max_output_bytes":-1,"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "negative grace_period_ms",
+			raw:  `{"grace_period_ms":-1,"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "negative max_heap_mb",
+			raw:  `{"roles":{"a":{"backend":"pi","max_heap_mb":-1}}}`,
+			want: "negative",
+		},
+		{
+			name: "negative timeout_s",
+			raw:  `{"roles":{"a":{"backend":"pi","timeout_s":-1}}}`,
+			want: "negative",
+		},
+		{
+			name: "max_concurrent too high",
+			raw:  `{"max_concurrent":65,"roles":{"a":{"backend":"pi"}}}`,
+			want: "<= 64",
+		},
+		{
+			name: "min_available_mb too low",
+			raw:  `{"min_available_mb":32,"roles":{"a":{"backend":"pi"}}}`,
+			want: ">= 64",
+		},
+		{
+			name: "max_output_bytes too low",
+			raw:  `{"max_output_bytes":512,"roles":{"a":{"backend":"pi"}}}`,
+			want: ">= 1024",
+		},
+		{
+			name: "max_output_bytes too high",
+			raw:  `{"max_output_bytes":16777217,"roles":{"a":{"backend":"pi"}}}`,
+			want: "<= 16777216",
+		},
+		{
+			name: "grace_period_ms too low",
+			raw:  `{"grace_period_ms":10,"roles":{"a":{"backend":"pi"}}}`,
+			want: ">= 50",
+		},
+		{
+			name: "grace_period_ms too high",
+			raw:  `{"grace_period_ms":60001,"roles":{"a":{"backend":"pi"}}}`,
+			want: "<= 60000",
+		},
+		{
+			name: "max_heap_mb too low",
+			raw:  `{"roles":{"a":{"backend":"pi","max_heap_mb":32}}}`,
+			want: ">= 64",
+		},
+		{
+			name: "timeout_s too high",
+			raw:  `{"roles":{"a":{"backend":"pi","timeout_s":86401}}}`,
+			want: "<= 86400",
+		},
+		{
+			name: "invalid role name uppercase",
+			raw:  `{"roles":{"Scout":{"backend":"pi"}}}`,
+			want: "invalid role name",
+		},
+		{
+			name: "invalid role name dash prefix",
+			raw:  `{"roles":{"-bad":{"backend":"pi"}}}`,
+			want: "invalid role name",
+		},
+		{
+			name: "invalid backend",
+			raw:  `{"roles":{"a":{"backend":"shell"}}}`,
+			want: "backend must be",
+		},
+		{
+			name: "command missing for command backend",
+			raw:  `{"roles":{"a":{"backend":"command"}}}`,
+			want: "command is required",
+		},
+		{
+			name: "command forbidden for pi backend",
+			raw:  `{"roles":{"a":{"backend":"pi","command":["pi"]}}}`,
+			want: "command is forbidden",
+		},
+		{
+			name: "invalid effort",
+			raw:  `{"roles":{"a":{"backend":"pi","effort":"extreme"}}}`,
+			want: "effort must be",
+		},
+		{
+			name: "invalid tool name",
+			raw:  `{"roles":{"a":{"backend":"pi","tools":["read;rm"]}}}`,
+			want: "invalid tool name",
+		},
+		{
+			name: "whitespace state_dir",
+			raw:  `{"state_dir":"   ","roles":{"a":{"backend":"pi"}}}`,
+			want: "whitespace",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(tc.raw))
+			if err == nil {
+				t.Fatalf("Parse(%s) succeeded, want error containing %q", tc.raw, tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Parse() error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestParseAndLoadFileOversized(t *testing.T) {
+	t.Parallel()
+
+	big := append([]byte(`{"roles":{"a":{"backend":"pi","model":"`), bytes.Repeat([]byte("x"), MaxConfigBytes)...)
+	big = append(big, []byte(`"}}}`)...)
+	if _, err := Parse(big); err == nil {
+		t.Fatal("Parse(oversized) succeeded, want error")
+	}
+
+	p := filepath.Join(t.TempDir(), "big.json")
+	if err := os.WriteFile(p, big, 0o600); err != nil {
+		t.Fatalf("write oversized config: %v", err)
+	}
+	if _, err := LoadFile(p); err == nil {
+		t.Fatal("LoadFile(oversized) succeeded, want error")
+	}
+}
+
+func TestLoadExampleConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := LoadFile(filepath.Join("..", "..", "examples", "subagent-guard.json"))
+	if err != nil {
+		t.Fatalf("LoadFile(examples/subagent-guard.json) error = %v", err)
+	}
+	if cfg.MaxConcurrent != 3 || cfg.MinAvailableMB != 1024 || cfg.MaxOutputBytes != 65536 {
+		t.Fatalf("unexpected example limits: %+v", cfg)
+	}
+	scout, ok := cfg.Roles["scout"]
+	if !ok || !scout.Readonly || scout.Backend != "pi" {
+		t.Fatalf("unexpected scout role: %+v (ok=%t)", scout, ok)
+	}
+	impl, ok := cfg.Roles["implementer"]
+	if !ok || impl.Readonly || impl.Backend != "pi" {
+		t.Fatalf("unexpected implementer role: %+v (ok=%t)", impl, ok)
+	}
+}
+
+func FuzzParse(f *testing.F) {
+	f.Add([]byte(`{"roles":{"scout":{"backend":"pi"}}}`))
+	f.Add([]byte(`{"max_concurrent":-1,"roles":{"a":{"backend":"pi"}}}`))
+	f.Add([]byte(`{"roles":{"a":{"backend":"command","command":["/bin/true"]}}}`))
+	f.Add([]byte(`null`))
+	f.Add([]byte(`{`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		cfg, err := Parse(data)
+		if err != nil {
+			return
+		}
+		if len(cfg.Roles) == 0 {
+			t.Fatal("Parse returned empty Roles without error")
+		}
+		if cfg.MaxConcurrent < minConcurrent || cfg.MaxConcurrent > maxConcurrent {
+			t.Fatalf("MaxConcurrent out of bounds: %d", cfg.MaxConcurrent)
+		}
+		if cfg.MinAvailableMB < minAvailableMB {
+			t.Fatalf("MinAvailableMB out of bounds: %d", cfg.MinAvailableMB)
+		}
+		if cfg.MaxOutputBytes < minOutputBytes || cfg.MaxOutputBytes > maxOutputBytes {
+			t.Fatalf("MaxOutputBytes out of bounds: %d", cfg.MaxOutputBytes)
+		}
+		if cfg.GracePeriodMS < minGraceMS || cfg.GracePeriodMS > maxGraceMS {
+			t.Fatalf("GracePeriodMS out of bounds: %d", cfg.GracePeriodMS)
+		}
+	})
+}

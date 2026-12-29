@@ -1,0 +1,964 @@
+package runner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mikomiel/subagent-guard/internal/config"
+	"github.com/mikomiel/subagent-guard/internal/memguard"
+	"github.com/mikomiel/subagent-guard/internal/procgroup"
+)
+
+const (
+	StateRunning   = "running"
+	StateCompleted = "completed"
+	StateFailed    = "failed"
+	StateStopped   = "stopped"
+	StateUnproven  = "unproven"
+
+	maxStderrBytes  = 64 << 10
+	maxMetaBytes    = 1 << 20
+	maxSessionBytes = 64 << 20
+)
+
+var (
+	// ErrMaxConcurrent indicates all configured worker slots are occupied.
+	ErrMaxConcurrent = errors.New("max concurrent workers reached")
+	// ErrRunNotFound indicates no active or persisted run matches the ID.
+	ErrRunNotFound = errors.New("run not found")
+	// ErrRunNotResumable indicates a prior run is running or lacks proven exit.
+	ErrRunNotResumable = errors.New("run is not resumable")
+	// ErrRunNotLive indicates metadata says running but no live supervisor tracks it.
+	ErrRunNotLive = errors.New("run has no live supervisor process")
+
+	runIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+)
+
+// LaunchSpec describes a prepared worker command before optional wrapping.
+type LaunchSpec struct {
+	RunID       string
+	RoleName    string
+	Role        config.RoleConfig
+	Workdir     string
+	RunDir      string
+	SessionPath string
+	Argv        []string
+	Env         []string
+	Readonly    bool
+}
+
+// WrapCommandFunc wraps a worker launch (for confinement, locking, or hooks).
+// The returned cleanup callback always runs after the worker exits.
+type WrapCommandFunc func(ctx context.Context, spec LaunchSpec) (LaunchSpec, func() error, error)
+
+// Options configures a Manager.
+type Options struct {
+	Config         config.Config
+	Guard          *memguard.Guard
+	WrapCommand    WrapCommandFunc
+	EnvPassthrough []string
+	BaseEnv        map[string]string
+	MaxSpillBytes  int64
+	Now            func() time.Time
+}
+
+// SpawnRequest starts a new background or synchronous worker run.
+type SpawnRequest struct {
+	Role       string
+	Workdir    string
+	Prompt     string
+	WaitMemory bool
+}
+
+// ContinueRequest starts a new run seeded with a prior run's session.jsonl.
+type ContinueRequest struct {
+	ParentRunID string
+	Prompt      string
+	Workdir     string
+	WaitMemory  bool
+}
+
+// JobSnapshot is the JSON-serializable state of one worker run.
+type JobSnapshot struct {
+	RunID            string              `json:"run_id"`
+	ParentRunID      string              `json:"parent_run_id,omitempty"`
+	Role             string              `json:"role"`
+	Backend          string              `json:"backend"`
+	Workdir          string              `json:"workdir"`
+	State            string              `json:"state"`
+	ExitCode         int                 `json:"exit_code"`
+	ExitState        procgroup.ExitState `json:"exit_state"`
+	Stopped          bool                `json:"stopped"`
+	Error            string              `json:"error,omitempty"`
+	SessionPath      string              `json:"session_path"`
+	OutputPath       string              `json:"output_path"`
+	StderrPath       string              `json:"stderr_path"`
+	StartedAt        time.Time           `json:"started_at"`
+	FinishedAt       *time.Time          `json:"finished_at,omitempty"`
+	Turns            int                 `json:"turns"`
+	LastTool         string              `json:"last_tool"`
+	Usage            Usage               `json:"usage"`
+	FinalReply       string              `json:"final_reply"`
+	ReplyTruncated   bool                `json:"reply_truncated"`
+	Lines            int64               `json:"lines"`
+	Bytes            int64               `json:"bytes"`
+	MalformedLines   int64               `json:"malformed_lines"`
+	OversizedLines   int64               `json:"oversized_lines"`
+	SpillBytes       int64               `json:"spill_bytes"`
+	SpillTruncated   bool                `json:"spill_truncated"`
+	GitRepo          bool                `json:"git_repo"`
+	ChangedPaths     []string            `json:"changed_paths"`
+	DiffStat         string              `json:"diff_stat"`
+	ObservationError string              `json:"observation_error,omitzero"`
+	AvailableMB      int                 `json:"available_mb"`
+	ReservedMB       int                 `json:"reserved_mb"`
+}
+
+func (s *JobSnapshot) normalize() {
+	if s.ChangedPaths == nil {
+		s.ChangedPaths = []string{}
+	} else {
+		for i, p := range s.ChangedPaths {
+			s.ChangedPaths[i] = sanitizeUTF8(p)
+		}
+	}
+	s.LastTool = sanitizeUTF8(s.LastTool)
+	s.FinalReply = sanitizeUTF8(s.FinalReply)
+	s.Error = sanitizeUTF8(s.Error)
+	s.DiffStat = sanitizeUTF8(s.DiffStat)
+	s.ObservationError = sanitizeUTF8(s.ObservationError)
+}
+
+// BuildPiArgv builds the isolated Pi headless JSON argv for a configured role.
+func BuildPiArgv(role config.RoleConfig, sessionPath, prompt string) []string {
+	argv := []string{
+		"pi",
+		"--mode", "json",
+		"-p",
+		"--no-extensions",
+		"--no-mcp",
+		"--no-skills",
+		"--no-prompt-templates",
+		"--no-context-files",
+		"--no-approve",
+	}
+	if role.Provider != "" {
+		argv = append(argv, "--provider", role.Provider)
+	}
+	if role.Model != "" {
+		argv = append(argv, "--model", role.Model)
+	}
+	if role.Effort != "" {
+		argv = append(argv, "--thinking", role.Effort)
+	}
+	if len(role.Tools) > 0 {
+		argv = append(argv, "--tools", strings.Join(role.Tools, ","))
+	}
+	if sessionPath != "" {
+		argv = append(argv, "--session", sessionPath)
+	}
+	if strings.HasPrefix(prompt, "-") {
+		argv = append(argv, "--", prompt)
+	} else {
+		argv = append(argv, prompt)
+	}
+	return argv
+}
+
+type managedRun struct {
+	mu         sync.Mutex
+	snap       JobSnapshot
+	persistErr error
+	reducer    *StreamReducer
+	cancel     context.CancelFunc
+	done       chan struct{}
+	active     bool
+}
+
+// Manager supervises concurrent worker runs with memory and slot bounds.
+type Manager struct {
+	cfg      config.Config
+	stateDir string
+	guard    *memguard.Guard
+	opts     Options
+	now      func() time.Time
+
+	mu              sync.Mutex
+	runs            map[string]*managedRun
+	pendingSlots    int
+	pendingReserved int
+	wg              sync.WaitGroup
+}
+
+// NewManager creates a Manager backed by opts.Config's effective state directory.
+func NewManager(opts Options) (*Manager, error) {
+	cfg := opts.Config
+	if len(cfg.Roles) == 0 {
+		return nil, errors.New("config has no roles")
+	}
+	if cfg.MaxConcurrent <= 0 {
+		cfg.MaxConcurrent = config.DefaultMaxConcurrent
+	}
+	if cfg.MinAvailableMB <= 0 {
+		cfg.MinAvailableMB = config.DefaultMinAvailableMB
+	}
+	if cfg.MaxOutputBytes <= 0 {
+		cfg.MaxOutputBytes = config.DefaultMaxOutputBytes
+	}
+	if cfg.GracePeriodMS <= 0 {
+		cfg.GracePeriodMS = config.DefaultGracePeriodMS
+	}
+	if opts.MaxSpillBytes <= 0 {
+		opts.MaxSpillBytes = DefaultMaxSpillBytes
+	}
+	guard := opts.Guard
+	if guard == nil {
+		guard = &memguard.Guard{MinAvailableMB: cfg.MinAvailableMB}
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	stateDir := cfg.EffectiveStateDir()
+	return &Manager{
+		cfg:      cfg,
+		stateDir: stateDir,
+		guard:    guard,
+		opts:     opts,
+		now:      now,
+		runs:     make(map[string]*managedRun),
+	}, nil
+}
+
+// Spawn admits and starts a new background worker run.
+func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (JobSnapshot, error) {
+	return m.spawnInternal(ctx, req, "", "")
+}
+
+// RunSync starts a worker run and blocks until it exits or ctx is cancelled.
+func (m *Manager) RunSync(ctx context.Context, req SpawnRequest) (JobSnapshot, error) {
+	snap, err := m.Spawn(ctx, req)
+	if err != nil {
+		return snap, err
+	}
+	waited, waitErr := m.Wait(ctx, snap.RunID)
+	if waitErr != nil {
+		stopped, stopErr := m.Stop(snap.RunID)
+		if stopErr == nil {
+			return stopped, waitErr
+		}
+		return waited, waitErr
+	}
+	return waited, nil
+}
+
+// Continue creates a fresh run seeded with a prior proven run's session.jsonl.
+func (m *Manager) Continue(ctx context.Context, req ContinueRequest) (JobSnapshot, error) {
+	if !runIDRE.MatchString(req.ParentRunID) {
+		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, req.ParentRunID)
+	}
+	parent, err := m.Status(req.ParentRunID)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	if parent.State == StateRunning {
+		return JobSnapshot{}, fmt.Errorf("%w: run %s is still running", ErrRunNotResumable, parent.RunID)
+	}
+	if parent.ExitState != procgroup.ExitProven {
+		return JobSnapshot{}, fmt.Errorf("%w: run %s exit is %s", ErrRunNotResumable, parent.RunID, parent.ExitState)
+	}
+	workdir := req.Workdir
+	if strings.TrimSpace(workdir) == "" {
+		workdir = parent.Workdir
+	}
+	return m.spawnInternal(
+		ctx,
+		SpawnRequest{
+			Role:       parent.Role,
+			Workdir:    workdir,
+			Prompt:     req.Prompt,
+			WaitMemory: req.WaitMemory,
+		},
+		parent.RunID,
+		parent.SessionPath,
+	)
+}
+
+func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRunID, parentSession string) (JobSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return JobSnapshot{}, err
+	}
+	role, ok := m.cfg.Roles[req.Role]
+	if !ok {
+		return JobSnapshot{}, fmt.Errorf("unknown role %q", req.Role)
+	}
+	workdir, err := validateWorkdir(req.Workdir)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	if role.Backend == "pi" && strings.TrimSpace(req.Prompt) == "" {
+		return JobSnapshot{}, errors.New("prompt is required for pi backend")
+	}
+
+	availMB, err := m.reserveSlotAndMemory(ctx, role.MaxHeapMB, req.WaitMemory)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	pendingTransferred := false
+	defer func() {
+		if !pendingTransferred {
+			m.releasePending(role.MaxHeapMB)
+		}
+	}()
+
+	runID, err := newRunID()
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	runDir := filepath.Join(m.stateDir, "runs", runID)
+	if err := ensurePrivateDir(m.stateDir); err != nil {
+		return JobSnapshot{}, err
+	}
+	if err := ensurePrivateDir(filepath.Join(m.stateDir, "runs")); err != nil {
+		return JobSnapshot{}, err
+	}
+	if err := os.Mkdir(runDir, 0o700); err != nil {
+		return JobSnapshot{}, fmt.Errorf("create run directory: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(runDir)
+		}
+	}()
+	tmpDir := filepath.Join(runDir, "tmp")
+	if err := os.Mkdir(tmpDir, 0o700); err != nil {
+		return JobSnapshot{}, fmt.Errorf("create run tmp directory: %w", err)
+	}
+
+	sessionPath := filepath.Join(runDir, "session.jsonl")
+	if parentSession != "" {
+		if err := copySessionFile(parentSession, sessionPath); err != nil {
+			return JobSnapshot{}, err
+		}
+	}
+
+	outputPath := filepath.Join(runDir, "output.ndjson")
+	stderrPath := filepath.Join(runDir, "stderr.log")
+	outFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return JobSnapshot{}, fmt.Errorf("create output log: %w", err)
+	}
+	errFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = outFile.Close()
+		return JobSnapshot{}, fmt.Errorf("create stderr log: %w", err)
+	}
+
+	var argv []string
+	if role.Backend == "pi" {
+		argv = BuildPiArgv(role, sessionPath, req.Prompt)
+	} else {
+		argv = slices.Clone(role.Command)
+	}
+	if m.cfg.CgroupMemoryMax {
+		argv = memguard.WrapCgroupMemoryMax(argv, role.MaxHeapMB)
+	}
+
+	spec := LaunchSpec{
+		RunID:       runID,
+		RoleName:    req.Role,
+		Role:        role,
+		Workdir:     workdir,
+		RunDir:      runDir,
+		SessionPath: sessionPath,
+		Argv:        argv,
+		Env:         m.buildEnv(tmpDir, role.MaxHeapMB),
+		Readonly:    role.Readonly,
+	}
+
+	var cleanup func() error
+	if m.opts.WrapCommand != nil {
+		spec, cleanup, err = m.opts.WrapCommand(ctx, spec)
+		if err != nil {
+			if cleanup != nil {
+				_ = cleanup()
+			}
+			_ = outFile.Close()
+			_ = errFile.Close()
+			return JobSnapshot{}, fmt.Errorf("wrap command: %w", err)
+		}
+	}
+	if len(spec.Argv) == 0 || strings.TrimSpace(spec.Argv[0]) == "" {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+		_ = outFile.Close()
+		_ = errFile.Close()
+		return JobSnapshot{}, errors.New("wrapped command argv is empty")
+	}
+
+	baseline := ObserveWorkspace(ctx, workdir)
+	reducer := NewStreamReducer(ReducerOptions{
+		MaxLineBytes:   DefaultMaxLineBytes,
+		MaxOutputBytes: m.cfg.MaxOutputBytes,
+		Spill:          outFile,
+		MaxSpillBytes:  m.opts.MaxSpillBytes,
+	})
+	stderrWriter := &cappedFileWriter{file: errFile, max: maxStderrBytes}
+
+	startedAt := m.now().UTC()
+	snap := JobSnapshot{
+		RunID:            runID,
+		ParentRunID:      parentRunID,
+		Role:             req.Role,
+		Backend:          role.Backend,
+		Workdir:          workdir,
+		State:            StateRunning,
+		ExitCode:         -1,
+		ExitState:        procgroup.ExitUnproven,
+		SessionPath:      sessionPath,
+		OutputPath:       outputPath,
+		StderrPath:       stderrPath,
+		StartedAt:        startedAt,
+		GitRepo:          baseline.GitRepo,
+		ChangedPaths:     []string{},
+		ObservationError: baseline.ObservationError,
+		AvailableMB:      availMB,
+		ReservedMB:       role.MaxHeapMB,
+	}
+
+	if err := writeMetaAtomic(filepath.Join(runDir, "meta.json"), snap); err != nil {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+		_ = outFile.Close()
+		_ = errFile.Close()
+		return JobSnapshot{}, err
+	}
+
+	runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(role.TimeoutS)*time.Second)
+	mr := &managedRun{
+		snap:    snap,
+		reducer: reducer,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		active:  true,
+	}
+
+	m.mu.Lock()
+	m.pendingSlots--
+	m.pendingReserved -= role.MaxHeapMB
+	pendingTransferred = true
+	committed = true
+	m.runs[runID] = mr
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	grace := time.Duration(m.cfg.GracePeriodMS) * time.Millisecond
+	go m.execute(runCtx, mr, spec, baseline, outFile, errFile, stderrWriter, cleanup, grace)
+	return mr.snapshot(), nil
+}
+
+func (m *Manager) execute(
+	runCtx context.Context,
+	mr *managedRun,
+	spec LaunchSpec,
+	baseline WorkspaceDiff,
+	outFile *os.File,
+	errFile *os.File,
+	stderrWriter *cappedFileWriter,
+	cleanup func() error,
+	grace time.Duration,
+) {
+	defer m.wg.Done()
+	defer mr.cancel()
+	defer close(mr.done)
+
+	var (
+		res       = procgroup.Result{ExitCode: -1, ExitState: procgroup.ExitUnproven}
+		runErr    error
+		cleanupEr error
+	)
+
+	defer func() {
+		mr.reducer.Finish()
+		outCloseErr := outFile.Close()
+		errCloseErr := errFile.Close()
+		if cleanup != nil {
+			if cerr := cleanup(); cerr != nil && cleanupEr == nil {
+				cleanupEr = cerr
+			}
+		}
+
+		after := ObserveWorkspace(context.Background(), spec.Workdir)
+		diff := DiffWorkspace(baseline, after)
+		sum := mr.reducer.Summary()
+		finishedAt := m.now().UTC()
+
+		state := StateFailed
+		if res.ExitState != procgroup.ExitProven {
+			state = StateUnproven
+		} else if res.Stopped {
+			state = StateStopped
+		} else if runErr == nil && res.ExitCode == 0 {
+			state = StateCompleted
+		}
+
+		errText := ""
+		for _, candidate := range []error{runErr, cleanupEr, outCloseErr, errCloseErr} {
+			if candidate != nil {
+				if errText != "" {
+					errText += "; "
+				}
+				errText += candidate.Error()
+			}
+		}
+
+		mr.mu.Lock()
+		mr.snap.State = state
+		mr.snap.ExitCode = res.ExitCode
+		mr.snap.ExitState = res.ExitState
+		mr.snap.Stopped = res.Stopped
+		mr.snap.Error = sanitizeUTF8(errText)
+		mr.snap.FinishedAt = &finishedAt
+		applySummary(&mr.snap, sum)
+		mr.snap.GitRepo = diff.GitRepo
+		mr.snap.ChangedPaths = diff.ChangedPaths
+		mr.snap.DiffStat = diff.DiffStat
+		mr.snap.ObservationError = diff.ObservationError
+		mr.snap.normalize()
+		finalSnap := mr.snap
+		mr.mu.Unlock()
+
+		metaErr := writeMetaAtomic(filepath.Join(spec.RunDir, "meta.json"), finalSnap)
+		mr.mu.Lock()
+		if metaErr != nil {
+			metaMsg := sanitizeUTF8("persist metadata: " + metaErr.Error())
+			if mr.snap.Error != "" {
+				mr.snap.Error += "; " + metaMsg
+			} else {
+				mr.snap.Error = metaMsg
+			}
+			mr.persistErr = fmt.Errorf("persist metadata: %w", metaErr)
+		}
+		mr.active = false
+		mr.mu.Unlock()
+	}()
+
+	cmd := exec.CommandContext(runCtx, spec.Argv[0], spec.Argv[1:]...)
+	cmd.Dir = spec.Workdir
+	cmd.Env = spec.Env
+	cmd.Stdin = nil
+	cmd.Stdout = mr.reducer
+	cmd.Stderr = stderrWriter
+	res, runErr = procgroup.Run(cmd, grace)
+}
+
+func (m *Manager) reserveSlotAndMemory(ctx context.Context, reserveMB int, wait bool) (int, error) {
+	m.mu.Lock()
+	activeCount, activeReserved := m.activeUsageLocked()
+	if activeCount+m.pendingSlots >= m.cfg.MaxConcurrent {
+		m.mu.Unlock()
+		return 0, ErrMaxConcurrent
+	}
+	m.pendingSlots++
+	m.pendingReserved += reserveMB
+	totalReserved := activeReserved + m.pendingReserved
+	m.mu.Unlock()
+
+	availMB, err := m.guard.Admit(ctx, totalReserved, wait)
+	if err != nil {
+		m.releasePending(reserveMB)
+		return 0, err
+	}
+	return availMB, nil
+}
+
+func (m *Manager) releasePending(reserveMB int) {
+	m.mu.Lock()
+	m.pendingSlots--
+	m.pendingReserved -= reserveMB
+	m.mu.Unlock()
+}
+
+func (m *Manager) activeUsageLocked() (int, int) {
+	count := 0
+	reserved := 0
+	for _, mr := range m.runs {
+		mr.mu.Lock()
+		if mr.active {
+			count++
+			reserved += mr.snap.ReservedMB
+		}
+		mr.mu.Unlock()
+	}
+	return count, reserved
+}
+
+func (m *Manager) buildEnv(tmpDir string, maxHeapMB int) []string {
+	pathEnv := os.Getenv("PATH")
+	if pathEnv == "" {
+		pathEnv = "/usr/local/bin:/usr/bin:/bin"
+	}
+	homeEnv := os.Getenv("HOME")
+	if homeEnv == "" {
+		homeEnv = filepath.Dir(tmpDir)
+	}
+	base := map[string]string{
+		"PATH":   pathEnv,
+		"HOME":   homeEnv,
+		"TMPDIR": tmpDir,
+		"LANG":   "C.UTF-8",
+	}
+	for _, name := range m.opts.EnvPassthrough {
+		if name == "" || strings.ContainsRune(name, '=') || name == "NODE_OPTIONS" {
+			continue
+		}
+		if val, ok := os.LookupEnv(name); ok {
+			base[name] = val
+		}
+	}
+	for k, v := range m.opts.BaseEnv {
+		if k != "" && !strings.ContainsRune(k, '=') {
+			base[k] = v
+		}
+	}
+
+	keys := make([]string, 0, len(base))
+	for k := range base {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	env := make([]string, 0, len(keys)+1)
+	for _, k := range keys {
+		env = append(env, k+"="+base[k])
+	}
+	return memguard.ApplyNodeOptions(env, maxHeapMB)
+}
+
+// Status returns the live or persisted snapshot for runID.
+func (m *Manager) Status(runID string) (JobSnapshot, error) {
+	if !runIDRE.MatchString(runID) {
+		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, runID)
+	}
+	m.mu.Lock()
+	mr, ok := m.runs[runID]
+	m.mu.Unlock()
+	if ok {
+		return mr.snapshot(), nil
+	}
+	return m.loadMeta(runID)
+}
+
+// List returns snapshots of all active and persisted runs sorted by start time.
+func (m *Manager) List() ([]JobSnapshot, error) {
+	byID := make(map[string]JobSnapshot)
+
+	runsDir := filepath.Join(m.stateDir, "runs")
+	entries, err := os.ReadDir(runsDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read runs directory: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !runIDRE.MatchString(entry.Name()) {
+			continue
+		}
+		if snap, loadErr := m.loadMeta(entry.Name()); loadErr == nil {
+			byID[snap.RunID] = snap
+		}
+	}
+
+	m.mu.Lock()
+	for id, mr := range m.runs {
+		byID[id] = mr.snapshot()
+	}
+	m.mu.Unlock()
+
+	out := make([]JobSnapshot, 0, len(byID))
+	for _, snap := range byID {
+		snap.normalize()
+		out = append(out, snap)
+	}
+	slices.SortFunc(out, func(a, b JobSnapshot) int {
+		if cmp := a.StartedAt.Compare(b.StartedAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.RunID, b.RunID)
+	})
+	return out, nil
+}
+
+// Wait blocks until runID finishes or ctx is cancelled.
+func (m *Manager) Wait(ctx context.Context, runID string) (JobSnapshot, error) {
+	if !runIDRE.MatchString(runID) {
+		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, runID)
+	}
+	m.mu.Lock()
+	mr, ok := m.runs[runID]
+	m.mu.Unlock()
+	if !ok {
+		return m.loadMeta(runID)
+	}
+	select {
+	case <-mr.done:
+		return mr.snapshot(), mr.persistFailure()
+	case <-ctx.Done():
+		return mr.snapshot(), ctx.Err()
+	}
+}
+
+// Stop cancels a running worker's process group and waits for completion.
+func (m *Manager) Stop(runID string) (JobSnapshot, error) {
+	if !runIDRE.MatchString(runID) {
+		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, runID)
+	}
+	m.mu.Lock()
+	mr, ok := m.runs[runID]
+	m.mu.Unlock()
+	if !ok {
+		snap, err := m.loadMeta(runID)
+		if err != nil {
+			return JobSnapshot{}, err
+		}
+		if snap.State == StateRunning {
+			return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
+		}
+		return snap, nil
+	}
+	mr.cancel()
+	<-mr.done
+	return mr.snapshot(), mr.persistFailure()
+}
+
+// Close cancels all active runs and waits for their goroutines to exit.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(m.runs))
+	for _, mr := range m.runs {
+		cancels = append(cancels, mr.cancel)
+	}
+	m.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	m.wg.Wait()
+	return nil
+}
+
+func (mr *managedRun) persistFailure() error {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	return mr.persistErr
+}
+
+func (mr *managedRun) snapshot() JobSnapshot {
+	mr.mu.Lock()
+	s := mr.snap
+	active := mr.active
+	mr.mu.Unlock()
+	if active {
+		applySummary(&s, mr.reducer.Summary())
+	}
+	s.ChangedPaths = slices.Clone(s.ChangedPaths)
+	s.normalize()
+	return s
+}
+
+func applySummary(s *JobSnapshot, sum Summary) {
+	s.Turns = sum.Turns
+	s.LastTool = sum.LastTool
+	s.Usage = sum.Usage
+	s.FinalReply = sum.FinalReply
+	s.ReplyTruncated = sum.ReplyTruncated
+	s.Lines = sum.Lines
+	s.Bytes = sum.Bytes
+	s.MalformedLines = sum.MalformedLines
+	s.OversizedLines = sum.OversizedLines
+	s.SpillBytes = sum.SpillBytes
+	s.SpillTruncated = sum.SpillTruncated
+}
+
+func (m *Manager) loadMeta(runID string) (snap JobSnapshot, err error) {
+	metaPath := filepath.Join(m.stateDir, "runs", runID, "meta.json")
+	f, err := os.Open(metaPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return JobSnapshot{}, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
+		}
+		return JobSnapshot{}, fmt.Errorf("open run metadata: %w", err)
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close run metadata: %w", cerr)
+		}
+	}()
+	data, err := io.ReadAll(io.LimitReader(f, maxMetaBytes+1))
+	if err != nil {
+		return JobSnapshot{}, fmt.Errorf("read run metadata: %w", err)
+	}
+	if len(data) > maxMetaBytes {
+		return JobSnapshot{}, fmt.Errorf("run metadata exceeds %d bytes", maxMetaBytes)
+	}
+	if err := jsonv2.Unmarshal(data, &snap); err != nil {
+		return JobSnapshot{}, fmt.Errorf("decode run metadata: %w", err)
+	}
+	snap.normalize()
+	return snap, nil
+}
+
+func writeMetaAtomic(path string, snap JobSnapshot) (err error) {
+	snap.normalize()
+	data, err := jsonv2.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("encode run metadata: %w", err)
+	}
+	data = append(data, '\n')
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "meta-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp metadata: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp metadata: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp metadata: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp metadata: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename temp metadata: %w", err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func copySessionFile(src, dst string) (err error) {
+	info, err := os.Stat(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat parent session: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("parent session path is not a regular file")
+	}
+	if info.Size() > maxSessionBytes {
+		return fmt.Errorf("parent session exceeds %d bytes", maxSessionBytes)
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open parent session: %w", err)
+	}
+	defer func() {
+		if cerr := in.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close parent session: %w", cerr)
+		}
+	}()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create child session: %w", err)
+	}
+	defer func() {
+		if cerr := out.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close child session: %w", cerr)
+		}
+	}()
+
+	if _, err := io.Copy(out, io.LimitReader(in, maxSessionBytes+1)); err != nil {
+		return fmt.Errorf("copy session: %w", err)
+	}
+	return nil
+}
+
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create state directory: %w", err)
+	}
+	return nil
+}
+
+func validateWorkdir(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", errors.New("workdir is required")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve workdir: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("stat workdir: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("workdir %q is not a directory", abs)
+	}
+	return abs, nil
+}
+
+func newRunID() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate run id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+type cappedFileWriter struct {
+	mu      sync.Mutex
+	file    *os.File
+	max     int64
+	written int64
+}
+
+func (w *cappedFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	rem := w.max - w.written
+	if rem <= 0 {
+		return len(p), nil
+	}
+	chunk := p
+	if int64(len(chunk)) > rem {
+		chunk = chunk[:rem]
+	}
+	n, err := w.file.Write(chunk)
+	if n > 0 {
+		w.written += int64(n)
+	}
+	if err != nil {
+		return len(p), nil
+	}
+	return len(p), nil
+}
