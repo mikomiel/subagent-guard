@@ -398,6 +398,16 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	if _, err := locker.Acquire(stateDir, aliasWork, false); !errors.Is(err, ErrWriterLockHeld) {
 		t.Fatalf("symlink alias writer Acquire() error = %v, want ErrWriterLockHeld", err)
 	}
+	// ClearHeld refuses while an active (non-held) writer holds the lock.
+	if err := locker.ClearHeld(stateDir, realWork); !errors.Is(err, ErrWriterLockHeld) {
+		t.Fatalf("ClearHeld on active same-locker writer: err=%v, want ErrWriterLockHeld", err)
+	}
+	lockerOther := NewWriterLocker()
+	defer func() { _ = lockerOther.Close() }()
+	if err := lockerOther.ClearHeld(stateDir, realWork); !errors.Is(err, ErrWriterLockHeld) {
+		t.Fatalf("ClearHeld on active cross-locker flock: err=%v, want ErrWriterLockHeld", err)
+	}
+
 	// Hold keeps the lock reserved even if Release is called, and survives Close() via .held.json.
 	if err := w1.Hold("run-unproven-1"); err != nil {
 		t.Fatalf("Hold() error = %v", err)
@@ -407,6 +417,18 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	}
 	if _, err := locker.Acquire(stateDir, realWork, false); !errors.Is(err, ErrWriterLockHeld) {
 		t.Fatalf("held writer lock did not block next writer: %v", err)
+	}
+	// Same-locker ClearHeld releases held entry AND removes .held.json so same locker admits again.
+	if err := locker.ClearHeld(stateDir, realWork); err != nil {
+		t.Fatalf("same-locker ClearHeld() error = %v", err)
+	}
+	wSame, err := locker.Acquire(stateDir, realWork, false)
+	if err != nil {
+		t.Fatalf("same-locker post-ClearHeld Acquire() error = %v", err)
+	}
+	// Hold again, close locker, and verify durable hold blocks fresh WriterLocker.
+	if err := wSame.Hold("run-unproven-2"); err != nil {
+		t.Fatalf("second Hold() error = %v", err)
 	}
 	if err := locker.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)

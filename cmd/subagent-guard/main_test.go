@@ -11,8 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/mikomiel/subagent-guard/internal/buildinfo"
 	"github.com/mikomiel/subagent-guard/internal/runner"
+	"github.com/mikomiel/subagent-guard/internal/sandbox"
 )
 
 func TestRun(t *testing.T) {
@@ -103,6 +106,18 @@ func TestRun(t *testing.T) {
 		{
 			name:       "status missing required flags",
 			args:       []string{"status"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "unlock missing required flags",
+			args:       []string{"unlock"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "mcp missing config and env",
+			args:       []string{"mcp"},
 			wantCode:   2,
 			wantErrOut: true,
 		},
@@ -266,5 +281,96 @@ func TestRunCancelledContext(t *testing.T) {
 	}
 	if stdout.Len() != 0 || stderr.Len() == 0 {
 		t.Fatalf("unexpected streams stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestUnlockAndMCPCLI(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux /proc/meminfo and POSIX shell")
+	}
+	t.Parallel()
+
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfgJSON := fmt.Sprintf(`{
+		"max_concurrent": 1,
+		"min_available_mb": 64,
+		"max_output_bytes": 4096,
+		"grace_period_ms": 500,
+		"state_dir": %q,
+		"roles": {
+			"echo": {
+				"backend": "command",
+				"command": ["/bin/sh", "-c", "echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":\"hi mcp\"}}'"],
+				"readonly": true,
+				"max_heap_mb": 64,
+				"timeout_s": 10
+			}
+		}
+	}`, stateDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Active cross-process flock must make subagent-guard unlock fail closed.
+	activeLocker := sandbox.NewWriterLocker()
+	activeHandle, err := activeLocker.Acquire(stateDir, workDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"unlock", "--config", cfgPath, "--workdir", workDir}, &out, &errBuf); code != 1 {
+		_ = activeHandle.Release()
+		_ = activeLocker.Close()
+		t.Fatalf("unlock during active flock = %d, want 1 (stderr=%q)", code, errBuf.String())
+	}
+	if err := activeHandle.Hold("run-stuck"); err != nil {
+		_ = activeLocker.Close()
+		t.Fatal(err)
+	}
+	if err := activeLocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"unlock", "--config", cfgPath, "--workdir", workDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("unlock = %d stderr=%q", code, errBuf.String())
+	}
+	var unlocked unlockOutput
+	if err := json.Unmarshal(out.Bytes(), &unlocked); err != nil || !unlocked.Cleared {
+		t.Fatalf("unexpected unlock output %q err=%v", out.String(), err)
+	}
+
+	// Verify runMCPWithTransport serves tools over in-memory transport.
+	serverT, clientT := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errBuf.Reset()
+	done := make(chan error, 1)
+	go func() {
+		done <- runMCPWithTransport(ctx, cfgPath, serverT, &errBuf)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "cli-test", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, clientT, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("client.Connect() error = %v", err)
+	}
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil || len(tools.Tools) != 5 {
+		_ = session.Close()
+		cancel()
+		t.Fatalf("ListTools() len=%d err=%v", len(tools.Tools), err)
+	}
+	_ = session.Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runMCPWithTransport() error = %v", err)
 	}
 }
