@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/mikomiel/subagent-guard/internal/config"
+	"github.com/mikomiel/subagent-guard/internal/hooks"
 	"github.com/mikomiel/subagent-guard/internal/memguard"
 	"github.com/mikomiel/subagent-guard/internal/procgroup"
+	"github.com/mikomiel/subagent-guard/internal/sandbox"
 )
 
 const (
@@ -68,11 +70,27 @@ type WrapCommandFunc func(ctx context.Context, spec LaunchSpec) (LaunchSpec, fun
 type Options struct {
 	Config         config.Config
 	Guard          *memguard.Guard
+	SandboxPlanner *sandbox.Planner
 	WrapCommand    WrapCommandFunc
 	EnvPassthrough []string
 	BaseEnv        map[string]string
 	MaxSpillBytes  int64
 	Now            func() time.Time
+}
+
+// SandboxDiag records confinement settings applied to one run.
+type SandboxDiag struct {
+	Enabled      bool   `json:"enabled"`
+	Confinement  string `json:"confinement"`
+	Readonly     bool   `json:"readonly"`
+	AllowNetwork bool   `json:"allow_network"`
+}
+
+// HookDiag records lifecycle hook outcomes for one run.
+type HookDiag struct {
+	PreStart     string `json:"pre_start"`
+	PostExit     string `json:"post_exit"`
+	TeardownHeld bool   `json:"teardown_held"`
 }
 
 // SpawnRequest starts a new background or synchronous worker run.
@@ -123,6 +141,8 @@ type JobSnapshot struct {
 	ChangedPaths     []string            `json:"changed_paths"`
 	DiffStat         string              `json:"diff_stat"`
 	ObservationError string              `json:"observation_error,omitzero"`
+	Sandbox          SandboxDiag         `json:"sandbox"`
+	Hooks            HookDiag            `json:"hooks"`
 	AvailableMB      int                 `json:"available_mb"`
 	ReservedMB       int                 `json:"reserved_mb"`
 }
@@ -190,11 +210,14 @@ type managedRun struct {
 
 // Manager supervises concurrent worker runs with memory and slot bounds.
 type Manager struct {
-	cfg      config.Config
-	stateDir string
-	guard    *memguard.Guard
-	opts     Options
-	now      func() time.Time
+	cfg        config.Config
+	stateDir   string
+	guard      *memguard.Guard
+	planner    *sandbox.Planner
+	locker     *sandbox.WriterLocker
+	hookRunner *hooks.Runner
+	opts       Options
+	now        func() time.Time
 
 	mu              sync.Mutex
 	runs            map[string]*managedRun
@@ -221,6 +244,9 @@ func NewManager(opts Options) (*Manager, error) {
 	if cfg.GracePeriodMS <= 0 {
 		cfg.GracePeriodMS = config.DefaultGracePeriodMS
 	}
+	if cfg.Hooks.TimeoutS <= 0 {
+		cfg.Hooks.TimeoutS = config.DefaultHookTimeoutS
+	}
 	if opts.MaxSpillBytes <= 0 {
 		opts.MaxSpillBytes = DefaultMaxSpillBytes
 	}
@@ -228,18 +254,26 @@ func NewManager(opts Options) (*Manager, error) {
 	if guard == nil {
 		guard = &memguard.Guard{MinAvailableMB: cfg.MinAvailableMB}
 	}
+	planner := opts.SandboxPlanner
+	if planner == nil {
+		planner = &sandbox.Planner{}
+	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
 	stateDir := cfg.EffectiveStateDir()
+	grace := time.Duration(cfg.GracePeriodMS) * time.Millisecond
 	return &Manager{
-		cfg:      cfg,
-		stateDir: stateDir,
-		guard:    guard,
-		opts:     opts,
-		now:      now,
-		runs:     make(map[string]*managedRun),
+		cfg:        cfg,
+		stateDir:   stateDir,
+		guard:      guard,
+		planner:    planner,
+		locker:     sandbox.NewWriterLocker(),
+		hookRunner: &hooks.Runner{Config: cfg.Hooks, Grace: grace},
+		opts:       opts,
+		now:        now,
+		runs:       make(map[string]*managedRun),
 	}, nil
 }
 
@@ -324,6 +358,17 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		}
 	}()
 
+	lockHandle, err := m.locker.Acquire(m.stateDir, workdir, role.Readonly)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	lockTransferred := false
+	defer func() {
+		if !lockTransferred {
+			_ = lockHandle.Release()
+		}
+	}()
+
 	runID, err := newRunID()
 	if err != nil {
 		return JobSnapshot{}, err
@@ -348,13 +393,28 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	if err := os.Mkdir(tmpDir, 0o700); err != nil {
 		return JobSnapshot{}, fmt.Errorf("create run tmp directory: %w", err)
 	}
+	childDir := filepath.Join(runDir, "child")
+	if err := os.Mkdir(childDir, 0o700); err != nil {
+		return JobSnapshot{}, fmt.Errorf("create run child directory: %w", err)
+	}
 
-	sessionPath := filepath.Join(runDir, "session.jsonl")
+	sessionPath := filepath.Join(childDir, "session.jsonl")
 	if parentSession != "" {
 		if err := copySessionFile(parentSession, sessionPath); err != nil {
 			return JobSnapshot{}, err
 		}
 	}
+
+	stageDir, stageCleanup, err := sandbox.StageRoleConfig(runDir, req.Role, role)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	stageTransferred := false
+	defer func() {
+		if !stageTransferred {
+			_ = stageCleanup()
+		}
+	}()
 
 	outputPath := filepath.Join(runDir, "output.ndjson")
 	stderrPath := filepath.Join(runDir, "stderr.log")
@@ -374,9 +434,6 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	} else {
 		argv = slices.Clone(role.Command)
 	}
-	if m.cfg.CgroupMemoryMax {
-		argv = memguard.WrapCgroupMemoryMax(argv, role.MaxHeapMB)
-	}
 
 	spec := LaunchSpec{
 		RunID:       runID,
@@ -388,6 +445,43 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		Argv:        argv,
 		Env:         m.buildEnv(tmpDir, role.MaxHeapMB),
 		Readonly:    role.Readonly,
+	}
+
+	sandboxDiag := SandboxDiag{
+		Enabled:     m.cfg.Sandbox.Enabled,
+		Confinement: "none",
+		Readonly:    role.Readonly,
+	}
+	if m.cfg.Sandbox.Enabled {
+		plan, perr := m.planner.Plan(sandbox.PlanRequest{
+			Sandbox:    m.cfg.Sandbox,
+			Role:       role,
+			Workdir:    workdir,
+			StateDir:   m.stateDir,
+			RunDir:     runDir,
+			StageDir:   stageDir,
+			ChildDir:   childDir,
+			WorkerArgv: spec.Argv,
+			HostEnv:    m.buildHostEnvForSandbox(),
+		})
+		if perr != nil {
+			_ = outFile.Close()
+			_ = errFile.Close()
+			return JobSnapshot{}, perr
+		}
+		spec.Argv = plan.Argv
+		spec.Workdir = plan.Workdir
+		sandboxDiag = SandboxDiag{
+			Enabled:      true,
+			Confinement:  "bwrap",
+			Readonly:     role.Readonly,
+			AllowNetwork: plan.AllowNetwork,
+		}
+	}
+
+	// Apply systemd-run cgroup MemoryMax strictly outside Bubblewrap.
+	if m.cfg.CgroupMemoryMax {
+		spec.Argv = memguard.WrapCgroupMemoryMax(spec.Argv, role.MaxHeapMB)
 	}
 
 	var cleanup func() error
@@ -411,7 +505,24 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		return JobSnapshot{}, errors.New("wrapped command argv is empty")
 	}
 
-	baseline := ObserveWorkspace(ctx, workdir)
+	preStartStatus, preStartErr := m.hookRunner.RunPreStart(ctx, hooks.PreStartEvent{
+		RunID:    runID,
+		Role:     req.Role,
+		Backend:  role.Backend,
+		Workdir:  spec.Workdir,
+		Readonly: role.Readonly,
+		Tools:    slices.Clone(role.Tools),
+	})
+	if preStartErr != nil {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+		_ = outFile.Close()
+		_ = errFile.Close()
+		return JobSnapshot{}, preStartErr
+	}
+
+	baseline := ObserveWorkspace(ctx, spec.Workdir)
 	reducer := NewStreamReducer(ReducerOptions{
 		MaxLineBytes:   DefaultMaxLineBytes,
 		MaxOutputBytes: m.cfg.MaxOutputBytes,
@@ -426,7 +537,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		ParentRunID:      parentRunID,
 		Role:             req.Role,
 		Backend:          role.Backend,
-		Workdir:          workdir,
+		Workdir:          spec.Workdir,
 		State:            StateRunning,
 		ExitCode:         -1,
 		ExitState:        procgroup.ExitUnproven,
@@ -437,6 +548,8 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		GitRepo:          baseline.GitRepo,
 		ChangedPaths:     []string{},
 		ObservationError: baseline.ObservationError,
+		Sandbox:          sandboxDiag,
+		Hooks:            HookDiag{PreStart: preStartStatus, PostExit: hooks.StatusNone},
 		AvailableMB:      availMB,
 		ReservedMB:       role.MaxHeapMB,
 	}
@@ -463,13 +576,15 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	m.pendingSlots--
 	m.pendingReserved -= role.MaxHeapMB
 	pendingTransferred = true
+	lockTransferred = true
+	stageTransferred = true
 	committed = true
 	m.runs[runID] = mr
 	m.wg.Add(1)
 	m.mu.Unlock()
 
 	grace := time.Duration(m.cfg.GracePeriodMS) * time.Millisecond
-	go m.execute(runCtx, mr, spec, baseline, outFile, errFile, stderrWriter, cleanup, grace)
+	go m.execute(runCtx, mr, spec, baseline, outFile, errFile, stderrWriter, lockHandle, stageCleanup, cleanup, grace)
 	return mr.snapshot(), nil
 }
 
@@ -481,6 +596,8 @@ func (m *Manager) execute(
 	outFile *os.File,
 	errFile *os.File,
 	stderrWriter *cappedFileWriter,
+	lockHandle *sandbox.LockHandle,
+	stageCleanup func() error,
 	cleanup func() error,
 	grace time.Duration,
 ) {
@@ -518,8 +635,47 @@ func (m *Manager) execute(
 			state = StateCompleted
 		}
 
+		var (
+			teardownHeld   bool
+			postExitStatus = hooks.StatusNone
+			lockErr        error
+			stageErr       error
+			postExitErr    error
+		)
+		if res.ExitState != procgroup.ExitProven {
+			teardownHeld = true
+			lockErr = lockHandle.Hold(spec.RunID)
+			postExitStatus = hooks.StatusHeldUnprov
+			if stageCleanup != nil {
+				stageErr = stageCleanup()
+			}
+		} else {
+			lockErr = lockHandle.Release()
+			if stageCleanup != nil {
+				stageErr = stageCleanup()
+			}
+			postExitStatus, postExitErr = m.hookRunner.RunPostExit(context.Background(), hooks.PostExitEvent{
+				RunID:        spec.RunID,
+				Role:         spec.RoleName,
+				Backend:      spec.Role.Backend,
+				Workdir:      spec.Workdir,
+				Readonly:     spec.Role.Readonly,
+				State:        state,
+				ExitCode:     res.ExitCode,
+				ExitState:    res.ExitState,
+				Stopped:      res.Stopped,
+				TeardownHeld: teardownHeld,
+				ChangedPaths: diff.ChangedPaths,
+				DiffStat:     diff.DiffStat,
+			})
+			if postExitErr != nil {
+				teardownHeld = true
+				state = StateFailed
+			}
+		}
+
 		errText := ""
-		for _, candidate := range []error{runErr, cleanupEr, outCloseErr, errCloseErr} {
+		for _, candidate := range []error{runErr, cleanupEr, outCloseErr, errCloseErr, lockErr, stageErr, postExitErr} {
 			if candidate != nil {
 				if errText != "" {
 					errText += "; "
@@ -540,12 +696,24 @@ func (m *Manager) execute(
 		mr.snap.ChangedPaths = diff.ChangedPaths
 		mr.snap.DiffStat = diff.DiffStat
 		mr.snap.ObservationError = diff.ObservationError
+		mr.snap.Hooks.PostExit = postExitStatus
+		mr.snap.Hooks.TeardownHeld = teardownHeld
 		mr.snap.normalize()
 		finalSnap := mr.snap
 		mr.mu.Unlock()
 
 		metaErr := writeMetaAtomic(filepath.Join(spec.RunDir, "meta.json"), finalSnap)
 		mr.mu.Lock()
+		if postExitErr != nil {
+			mr.persistErr = postExitErr
+		}
+		if lockErr != nil && res.ExitState != procgroup.ExitProven {
+			if mr.persistErr != nil {
+				mr.persistErr = fmt.Errorf("%w; hold writer lock: %v", mr.persistErr, lockErr)
+			} else {
+				mr.persistErr = fmt.Errorf("hold writer lock: %w", lockErr)
+			}
+		}
 		if metaErr != nil {
 			metaMsg := sanitizeUTF8("persist metadata: " + metaErr.Error())
 			if mr.snap.Error != "" {
@@ -553,7 +721,11 @@ func (m *Manager) execute(
 			} else {
 				mr.snap.Error = metaMsg
 			}
-			mr.persistErr = fmt.Errorf("persist metadata: %w", metaErr)
+			if mr.persistErr != nil {
+				mr.persistErr = fmt.Errorf("%w; persist metadata: %v", mr.persistErr, metaErr)
+			} else {
+				mr.persistErr = fmt.Errorf("persist metadata: %w", metaErr)
+			}
 		}
 		mr.active = false
 		mr.mu.Unlock()
@@ -651,6 +823,16 @@ func (m *Manager) buildEnv(tmpDir string, maxHeapMB int) []string {
 	return memguard.ApplyNodeOptions(env, maxHeapMB)
 }
 
+func (m *Manager) buildHostEnvForSandbox() []string {
+	env := slices.Clone(os.Environ())
+	for k, v := range m.opts.BaseEnv {
+		if k != "" && !strings.ContainsRune(k, '=') {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
 // Status returns the live or persisted snapshot for runID.
 func (m *Manager) Status(runID string) (JobSnapshot, error) {
 	if !runIDRE.MatchString(runID) {
@@ -745,7 +927,7 @@ func (m *Manager) Stop(runID string) (JobSnapshot, error) {
 	return mr.snapshot(), mr.persistFailure()
 }
 
-// Close cancels all active runs and waits for their goroutines to exit.
+// Close cancels all active runs, waits for their goroutines, and releases held locks.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(m.runs))
@@ -758,7 +940,7 @@ func (m *Manager) Close() error {
 		cancel()
 	}
 	m.wg.Wait()
-	return nil
+	return m.locker.Close()
 }
 
 func (mr *managedRun) persistFailure() error {

@@ -43,6 +43,14 @@ python3 -I scripts/pack_pi.py --version 0.0.1 --output /tmp/sg-pack-test
 rm -rf /tmp/sg-pack-test
 ```
 
+`go test -race -shuffle=on -timeout 120s ./...` skips live Bubblewrap tests by
+default so contributors never run `bwrap` unintentionally. In a disposable,
+isolated Linux VM with Bubblewrap installed, opt in explicitly with:
+
+```sh
+SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1 go test -race -v ./internal/sandbox
+```
+
 Scan the tree for secrets and private identifiers before pushing:
 
 ```sh
