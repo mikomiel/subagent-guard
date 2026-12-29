@@ -1,0 +1,34 @@
+[repository]
+name = "mikomiel/subagent-guard"
+base_branch = "main"
+forge = "github"
+
+[review]
+reviewer_id = 351676210
+reviewer_login = "ecomwizards-gandalf[bot]"
+reviewer_type = "Bot"
+require_app_approval = true
+required_checks = ["checks", "public-content", "dependency-review"]
+gate_context = "review"
+review_workflow = "merge-guard-review.yml"
+merge_workflow = "merge-guard-merge.yml"
+carry_unchanged_diff = false
+require_reviewed_head = true
+allow_clean_refresh = true
+
+[paths]
+# Allowlist for automatic merge after green checks and exact-head App approval.
+# Everything else requires a maintainer merge, including cmd/subagent-guard/**,
+# internal/**, integrations/pi/extensions/**, integrations/pi/package.json,
+# integrations/pi/test/**, examples/hooks/**, scripts/**, .github/**, go.mod,
+# go.sum, AGENTS.md, CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, LICENSE,
+# and release-please*.
+ordinary = [
+    "README.md",
+    "CHANGELOG.md",
+    "docs/*.md",
+    "examples/*.json",
+    "integrations/pi/README.md",
+    "integrations/pi/skills/subagent-workflow/SKILL.md",
+]
+dependency_update_exemption = false
