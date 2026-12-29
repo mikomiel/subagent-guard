@@ -46,6 +46,12 @@ func TestParseValidAndDefaults(t *testing.T) {
 	if cfg.GracePeriodMS != DefaultGracePeriodMS {
 		t.Fatalf("GracePeriodMS = %d, want %d", cfg.GracePeriodMS, DefaultGracePeriodMS)
 	}
+	if cfg.MaxRetainedRuns != DefaultMaxRetainedRuns {
+		t.Fatalf("MaxRetainedRuns = %d, want %d", cfg.MaxRetainedRuns, DefaultMaxRetainedRuns)
+	}
+	if cfg.RunRetentionHours != DefaultRunRetentionHours {
+		t.Fatalf("RunRetentionHours = %d, want %d", cfg.RunRetentionHours, DefaultRunRetentionHours)
+	}
 	if cfg.CgroupMemoryMax {
 		t.Fatal("CgroupMemoryMax = true, want false")
 	}
@@ -71,6 +77,8 @@ func TestParseZeroAppliesDefaults(t *testing.T) {
 		"min_available_mb": 0,
 		"max_output_bytes": 0,
 		"grace_period_ms": 0,
+		"max_retained_runs": 0,
+		"run_retention_hours": 0,
 		"roles": {
 			"runner": {
 				"backend": "pi",
@@ -84,7 +92,8 @@ func TestParseZeroAppliesDefaults(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 	if cfg.MaxConcurrent != DefaultMaxConcurrent || cfg.MinAvailableMB != DefaultMinAvailableMB ||
-		cfg.MaxOutputBytes != DefaultMaxOutputBytes || cfg.GracePeriodMS != DefaultGracePeriodMS {
+		cfg.MaxOutputBytes != DefaultMaxOutputBytes || cfg.GracePeriodMS != DefaultGracePeriodMS ||
+		cfg.MaxRetainedRuns != DefaultMaxRetainedRuns || cfg.RunRetentionHours != DefaultRunRetentionHours {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 	r := cfg.Roles["runner"]
@@ -245,6 +254,36 @@ func TestParseRejections(t *testing.T) {
 			name: "grace_period_ms too high",
 			raw:  `{"grace_period_ms":60001,"roles":{"a":{"backend":"pi"}}}`,
 			want: "<= 60000",
+		},
+		{
+			name: "null max_retained_runs",
+			raw:  `{"max_retained_runs":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "max_retained_runs must not be null",
+		},
+		{
+			name: "negative max_retained_runs",
+			raw:  `{"max_retained_runs":-1,"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "max_retained_runs too high",
+			raw:  `{"max_retained_runs":10001,"roles":{"a":{"backend":"pi"}}}`,
+			want: "<= 10000",
+		},
+		{
+			name: "null run_retention_hours",
+			raw:  `{"run_retention_hours":null,"roles":{"a":{"backend":"pi"}}}`,
+			want: "run_retention_hours must not be null",
+		},
+		{
+			name: "negative run_retention_hours",
+			raw:  `{"run_retention_hours":-1,"roles":{"a":{"backend":"pi"}}}`,
+			want: "negative",
+		},
+		{
+			name: "run_retention_hours too high",
+			raw:  `{"run_retention_hours":8761,"roles":{"a":{"backend":"pi"}}}`,
+			want: "<= 8760",
 		},
 		{
 			name: "max_heap_mb too low",
@@ -598,6 +637,47 @@ func TestLoadExampleConfig(t *testing.T) {
 	}
 }
 
+func TestParseRetentionSettings(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantRuns  int
+		wantHours int
+	}{
+		{
+			name:      "minimum valid bounds",
+			raw:       `{"max_retained_runs":1,"run_retention_hours":1,"roles":{"a":{"backend":"pi"}}}`,
+			wantRuns:  1,
+			wantHours: 1,
+		},
+		{
+			name:      "maximum valid bounds",
+			raw:       `{"max_retained_runs":10000,"run_retention_hours":8760,"roles":{"a":{"backend":"pi"}}}`,
+			wantRuns:  10000,
+			wantHours: 8760,
+		},
+		{
+			name:      "custom values",
+			raw:       `{"max_retained_runs":50,"run_retention_hours":24,"roles":{"a":{"backend":"pi"}}}`,
+			wantRuns:  50,
+			wantHours: 24,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := Parse([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if cfg.MaxRetainedRuns != tc.wantRuns || cfg.RunRetentionHours != tc.wantHours {
+				t.Fatalf("got retained=%d hours=%d, want %d/%d", cfg.MaxRetainedRuns, cfg.RunRetentionHours, tc.wantRuns, tc.wantHours)
+			}
+		})
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add([]byte(`{"roles":{"scout":{"backend":"pi"}}}`))
 	f.Add([]byte(`{"max_concurrent":-1,"roles":{"a":{"backend":"pi"}}}`))
@@ -624,6 +704,12 @@ func FuzzParse(f *testing.F) {
 		}
 		if cfg.GracePeriodMS < minGraceMS || cfg.GracePeriodMS > maxGraceMS {
 			t.Fatalf("GracePeriodMS out of bounds: %d", cfg.GracePeriodMS)
+		}
+		if cfg.MaxRetainedRuns < minMaxRetainedRuns || cfg.MaxRetainedRuns > maxMaxRetainedRuns {
+			t.Fatalf("MaxRetainedRuns out of bounds: %d", cfg.MaxRetainedRuns)
+		}
+		if cfg.RunRetentionHours < minRunRetentionHours || cfg.RunRetentionHours > maxRunRetentionHours {
+			t.Fatalf("RunRetentionHours out of bounds: %d", cfg.RunRetentionHours)
 		}
 	})
 }

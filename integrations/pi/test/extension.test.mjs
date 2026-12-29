@@ -8,6 +8,7 @@ import subagentGuard from "../extensions/index.js";
 import { loadOperatorConfig } from "../lib/config.js";
 import { createDeliveryController } from "../lib/delivery.js";
 import { isWithinDir, pathsOverlap } from "../lib/guard.js";
+import { DEFAULT_MAX_SESSION_RUNS, createRunSupervisor } from "../lib/runner.js";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1901,4 +1902,129 @@ test("delivery controller retires pending retries on session switch and tree bra
   await sleep(90);
   assert.equal(treeCalls, 1);
   assert.equal(treeSent.length, 0);
+});
+
+test("run supervisor bounds settled session runs while protecting active and blocking writers", async (t) => {
+  assert.equal(DEFAULT_MAX_SESSION_RUNS, 200);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-retention-"));
+  const workDir = path.join(tmp, "work");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const makeMockScript = (name, runId, state, exitState, delayMs = 0) => {
+    const scriptPath = path.join(tmp, name);
+    const snap = JSON.stringify({
+      run_id: runId,
+      state,
+      exit_code: state === "completed" ? 0 : -1,
+      exit_state: exitState,
+      hooks: { pre_start: "passed", post_exit: "none", teardown_held: exitState !== "proven" },
+    });
+    const sleepLine = delayMs > 0 ? `exec sleep ${(delayMs / 1000).toFixed(2)}\n` : "";
+    fs.writeFileSync(scriptPath, `#!/bin/sh\n${sleepLine}echo '${snap}'\n`);
+    fs.chmodSync(scriptPath, 0o755);
+    return scriptPath;
+  };
+
+  let clock = 1_700_000_000_000;
+  const sup = createRunSupervisor({
+    maxSessionRuns: 2,
+    startupCheckMs: 200,
+    now: () => {
+      clock += 100;
+      return clock;
+    },
+  });
+  t.after(() => {
+    sup.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const cfg = {
+    configPath: path.join(tmp, "config.json"),
+    stateDir,
+    maxConcurrent: 4,
+    roles: new Map([
+      ["scout", { readonly: true }],
+      ["writer", { readonly: false }],
+    ]),
+  };
+
+  // Case 1: only settled evictable runs -> keeps the 2 newest.
+  const settledIds = [];
+  for (let i = 1; i <= 5; i += 1) {
+    const id = `a0000000000000000000000${i}`;
+    settledIds.push(id);
+    const script = makeMockScript(`settled-${i}.sh`, id, "completed", "proven");
+    await sup.spawnRun({
+      binaryPath: script,
+      config: cfg,
+      roleName: "scout",
+      workdir: workDir,
+      prompt: `task-${i}`,
+      sessionCwd: workDir,
+      origin: {},
+    });
+    await sup.getRun(id).settledPromise;
+  }
+  assert.deepEqual(
+    sup.listRuns().map((r) => r.goRunId),
+    settledIds.slice(-2),
+  );
+  assert.equal(sup.getRun(settledIds[0]), null);
+
+  // Case 2: active run and blocking unproven writer are never evicted.
+  const activeId = "b00000000000000000000001";
+  const blockingId = "b00000000000000000000002";
+  const extraId = "b00000000000000000000003";
+
+  const blockingScript = makeMockScript("blocking.sh", blockingId, "unproven", "unproven");
+  await sup.spawnRun({
+    binaryPath: blockingScript,
+    config: cfg,
+    roleName: "writer",
+    workdir: workDir,
+    prompt: "unproven-write",
+    sessionCwd: workDir,
+    origin: {},
+  });
+  await sup.getRun(blockingId).settledPromise;
+
+  const activeScript = makeMockScript("active.sh", activeId, "completed", "proven", 10000);
+  const spawnedActive = await sup.spawnRun({
+    binaryPath: activeScript,
+    config: cfg,
+    roleName: "scout",
+    workdir: workDir,
+    prompt: "long-running",
+    sessionCwd: workDir,
+    origin: {},
+  });
+  const activeRun = sup.getRun(spawnedActive.run_id);
+
+  const extraScript = makeMockScript("extra.sh", extraId, "completed", "proven");
+  const spawnedExtra = await sup.spawnRun({
+    binaryPath: extraScript,
+    config: cfg,
+    roleName: "scout",
+    workdir: workDir,
+    prompt: "extra",
+    sessionCwd: workDir,
+    origin: {},
+  });
+  const extraRef = sup.getRun(spawnedExtra.run_id);
+  if (extraRef) {
+    await extraRef.settledPromise;
+  }
+
+  const kept = sup.listRuns();
+  assert.equal(kept.length, 2, "must evict settled read-only runs down to maxSessionRuns");
+  assert.ok(kept.includes(activeRun), "active run must never be evicted");
+  assert.ok(sup.getRun(blockingId) !== null, "blocking unproven writer must never be evicted");
+  assert.equal(sup.getRun(extraId), null, "evictable settled run should be dropped once protected runs fill cap");
+
+  sup.shutdown();
+  await activeRun.settledPromise;
 });

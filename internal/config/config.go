@@ -20,31 +20,37 @@ const (
 	// MaxConfigBytes caps configuration file and payload size at 1 MiB.
 	MaxConfigBytes = 1 << 20
 
-	DefaultMaxConcurrent  = 3
-	DefaultMinAvailableMB = 1024
-	DefaultMaxOutputBytes = 65536
-	DefaultGracePeriodMS  = 3000
-	DefaultMaxHeapMB      = 512
-	DefaultScoutMaxHeapMB = 64
-	DefaultScoutMaxTurns  = 16
-	DefaultTimeoutS       = 300
-	DefaultHookTimeoutS   = 30
+	DefaultMaxConcurrent     = 3
+	DefaultMinAvailableMB    = 1024
+	DefaultMaxOutputBytes    = 65536
+	DefaultGracePeriodMS     = 3000
+	DefaultMaxRetainedRuns   = 200
+	DefaultRunRetentionHours = 168
+	DefaultMaxHeapMB         = 512
+	DefaultScoutMaxHeapMB    = 64
+	DefaultScoutMaxTurns     = 16
+	DefaultTimeoutS          = 300
+	DefaultHookTimeoutS      = 30
 
-	minConcurrent    = 1
-	maxConcurrent    = 64
-	minAvailableMB   = 64
-	minOutputBytes   = 1024
-	maxOutputBytes   = 16777216
-	minGraceMS       = 50
-	maxGraceMS       = 60000
-	minHeapMB        = 64
-	maxHeapMB        = 65536
-	minTimeoutS      = 1
-	maxTimeoutS      = 86400
-	minHookTimeout   = 1
-	maxHookTimeout   = 600
-	minScoutMaxTurns = 1
-	maxScoutMaxTurns = 64
+	minConcurrent        = 1
+	maxConcurrent        = 64
+	minAvailableMB       = 64
+	minOutputBytes       = 1024
+	maxOutputBytes       = 16777216
+	minGraceMS           = 50
+	maxGraceMS           = 60000
+	minMaxRetainedRuns   = 1
+	maxMaxRetainedRuns   = 10000
+	minRunRetentionHours = 1
+	maxRunRetentionHours = 8760
+	minHeapMB            = 64
+	maxHeapMB            = 65536
+	minTimeoutS          = 1
+	maxTimeoutS          = 86400
+	minHookTimeout       = 1
+	maxHookTimeout       = 600
+	minScoutMaxTurns     = 1
+	maxScoutMaxTurns     = 64
 )
 
 var (
@@ -104,15 +110,17 @@ func IsUnsafeWorkdirPath(p string) bool {
 
 // Config defines supervisor limits, confinement, hooks, and worker roles.
 type Config struct {
-	MaxConcurrent   int
-	MinAvailableMB  int
-	MaxOutputBytes  int
-	GracePeriodMS   int
-	StateDir        string
-	CgroupMemoryMax bool
-	Sandbox         SandboxConfig
-	Hooks           HooksConfig
-	Roles           map[string]RoleConfig
+	MaxConcurrent     int
+	MinAvailableMB    int
+	MaxOutputBytes    int
+	GracePeriodMS     int
+	MaxRetainedRuns   int
+	RunRetentionHours int
+	StateDir          string
+	CgroupMemoryMax   bool
+	Sandbox           SandboxConfig
+	Hooks             HooksConfig
+	Roles             map[string]RoleConfig
 }
 
 // SandboxConfig defines fail-closed Bubblewrap confinement settings.
@@ -174,15 +182,17 @@ func ValidRoleName(name string) bool {
 }
 
 type rawConfig struct {
-	MaxConcurrent   jsontext.Value `json:"max_concurrent"`
-	MinAvailableMB  jsontext.Value `json:"min_available_mb"`
-	MaxOutputBytes  jsontext.Value `json:"max_output_bytes"`
-	GracePeriodMS   jsontext.Value `json:"grace_period_ms"`
-	StateDir        jsontext.Value `json:"state_dir"`
-	CgroupMemoryMax jsontext.Value `json:"cgroup_memory_max"`
-	Sandbox         jsontext.Value `json:"sandbox"`
-	Hooks           jsontext.Value `json:"hooks"`
-	Roles           jsontext.Value `json:"roles"`
+	MaxConcurrent     jsontext.Value `json:"max_concurrent"`
+	MinAvailableMB    jsontext.Value `json:"min_available_mb"`
+	MaxOutputBytes    jsontext.Value `json:"max_output_bytes"`
+	GracePeriodMS     jsontext.Value `json:"grace_period_ms"`
+	MaxRetainedRuns   jsontext.Value `json:"max_retained_runs"`
+	RunRetentionHours jsontext.Value `json:"run_retention_hours"`
+	StateDir          jsontext.Value `json:"state_dir"`
+	CgroupMemoryMax   jsontext.Value `json:"cgroup_memory_max"`
+	Sandbox           jsontext.Value `json:"sandbox"`
+	Hooks             jsontext.Value `json:"hooks"`
+	Roles             jsontext.Value `json:"roles"`
 }
 
 type rawSandbox struct {
@@ -277,6 +287,14 @@ func Parse(data []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxRetained, err := decodeIntDefault("max_retained_runs", raw.MaxRetainedRuns, DefaultMaxRetainedRuns, minMaxRetainedRuns, maxMaxRetainedRuns)
+	if err != nil {
+		return Config{}, err
+	}
+	retentionHours, err := decodeIntDefault("run_retention_hours", raw.RunRetentionHours, DefaultRunRetentionHours, minRunRetentionHours, maxRunRetentionHours)
+	if err != nil {
+		return Config{}, err
+	}
 	stateDir, err := decodeStringOptional("state_dir", raw.StateDir)
 	if err != nil {
 		return Config{}, err
@@ -309,15 +327,17 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	return Config{
-		MaxConcurrent:   maxConc,
-		MinAvailableMB:  minAvail,
-		MaxOutputBytes:  maxOut,
-		GracePeriodMS:   graceMS,
-		StateDir:        stateDir,
-		CgroupMemoryMax: cgroupMax,
-		Sandbox:         sandboxCfg,
-		Hooks:           hooksCfg,
-		Roles:           roles,
+		MaxConcurrent:     maxConc,
+		MinAvailableMB:    minAvail,
+		MaxOutputBytes:    maxOut,
+		GracePeriodMS:     graceMS,
+		MaxRetainedRuns:   maxRetained,
+		RunRetentionHours: retentionHours,
+		StateDir:          stateDir,
+		CgroupMemoryMax:   cgroupMax,
+		Sandbox:           sandboxCfg,
+		Hooks:             hooksCfg,
+		Roles:             roles,
 	}, nil
 }
 

@@ -33,9 +33,11 @@ const (
 	StateStopped   = "stopped"
 	StateUnproven  = "unproven"
 
-	maxStderrBytes  = 64 << 10
-	maxMetaBytes    = 1 << 20
-	maxSessionBytes = 64 << 20
+	maxStderrBytes          = 64 << 10
+	maxMetaBytes            = 1 << 20
+	maxSessionBytes         = 64 << 20
+	maxHeldMarkerBytes      = 64 << 10
+	maxInMemoryFinishedRuns = 64
 )
 
 var (
@@ -227,6 +229,7 @@ type Manager struct {
 	now        func() time.Time
 
 	mu              sync.Mutex
+	pruneMu         sync.Mutex
 	runs            map[string]*managedRun
 	pendingSlots    int
 	pendingReserved int
@@ -250,6 +253,12 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	if cfg.GracePeriodMS <= 0 {
 		cfg.GracePeriodMS = config.DefaultGracePeriodMS
+	}
+	if cfg.MaxRetainedRuns <= 0 {
+		cfg.MaxRetainedRuns = config.DefaultMaxRetainedRuns
+	}
+	if cfg.RunRetentionHours <= 0 {
+		cfg.RunRetentionHours = config.DefaultRunRetentionHours
 	}
 	if cfg.Hooks.TimeoutS <= 0 {
 		cfg.Hooks.TimeoutS = config.DefaultHookTimeoutS
@@ -816,6 +825,12 @@ func (m *Manager) execute(
 		}
 		mr.active = false
 		mr.mu.Unlock()
+		if metaErr == nil {
+			m.mu.Lock()
+			m.pruneInMemoryRunsLocked()
+			m.mu.Unlock()
+			m.pruneDiskRuns()
+		}
 	}()
 
 	if scoutReq != nil {
@@ -862,6 +877,201 @@ func wrapTimeoutError(timeoutS int, err error) error {
 	default:
 		return fmt.Errorf("worker timed out after %ds: %w", timeoutS, err)
 	}
+}
+
+func (m *Manager) pruneInMemoryRunsLocked() {
+	limit := min(m.cfg.MaxRetainedRuns, maxInMemoryFinishedRuns)
+	if limit <= 0 {
+		return
+	}
+	type candidate struct {
+		id string
+		at time.Time
+	}
+	finished := make([]candidate, 0, len(m.runs))
+	for id, mr := range m.runs {
+		mr.mu.Lock()
+		active := mr.active
+		at := runSortTime(mr.snap)
+		mr.mu.Unlock()
+		if active {
+			continue
+		}
+		finished = append(finished, candidate{id: id, at: at})
+	}
+	if len(finished) <= limit {
+		return
+	}
+	slices.SortFunc(finished, func(a, b candidate) int {
+		if cmp := a.at.Compare(b.at); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	for i := range len(finished) - limit {
+		delete(m.runs, finished[i].id)
+	}
+}
+
+func (m *Manager) pruneDiskRuns() {
+	m.pruneMu.Lock()
+	defer m.pruneMu.Unlock()
+
+	protected, err := readHeldRunIDs(m.stateDir)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	for id, mr := range m.runs {
+		mr.mu.Lock()
+		active := mr.active
+		mr.mu.Unlock()
+		if active {
+			protected[id] = true
+		}
+	}
+	m.mu.Unlock()
+
+	runsDir := filepath.Join(m.stateDir, "runs")
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		return
+	}
+
+	type diskCandidate struct {
+		id   string
+		path string
+		at   time.Time
+	}
+	candidates := make([]diskCandidate, 0, len(entries))
+	for _, entry := range entries {
+		id := entry.Name()
+		if !runIDRE.MatchString(id) || protected[id] {
+			continue
+		}
+		runPath := filepath.Join(runsDir, id)
+		info, lerr := os.Lstat(runPath)
+		if lerr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		snap, loadErr := m.loadMeta(id)
+		if loadErr != nil {
+			continue
+		}
+		if snap.State == StateRunning || snap.ExitState != procgroup.ExitProven || snap.Hooks.TeardownHeld {
+			continue
+		}
+		candidates = append(candidates, diskCandidate{
+			id:   id,
+			path: runPath,
+			at:   runSortTime(snap),
+		})
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	slices.SortFunc(candidates, func(a, b diskCandidate) int {
+		if cmp := a.at.Compare(b.at); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.id, b.id)
+	})
+
+	cutoff := m.now().UTC().Add(-time.Duration(m.cfg.RunRetentionHours) * time.Hour)
+	remaining := len(candidates)
+	for _, cand := range candidates {
+		expired := cand.at.Before(cutoff)
+		excess := remaining > m.cfg.MaxRetainedRuns
+		if !expired && !excess {
+			break
+		}
+		if info, lerr := os.Lstat(cand.path); lerr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.RemoveAll(cand.path); err == nil {
+			remaining--
+			m.mu.Lock()
+			if mr, ok := m.runs[cand.id]; ok {
+				mr.mu.Lock()
+				active := mr.active
+				mr.mu.Unlock()
+				if !active {
+					delete(m.runs, cand.id)
+				}
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func readHeldRunIDs(stateDir string) (map[string]bool, error) {
+	locksDir := filepath.Join(stateDir, "locks")
+	entries, err := os.ReadDir(locksDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]bool{}, nil
+		}
+		return nil, err
+	}
+	protected := make(map[string]bool)
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".held.json") {
+			continue
+		}
+		markerPath := filepath.Join(locksDir, entry.Name())
+		info, lerr := os.Lstat(markerPath)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, lerr
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxHeldMarkerBytes {
+			continue
+		}
+		raw, rerr := readRegularBounded(markerPath, maxHeldMarkerBytes)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, rerr
+		}
+		var marker struct {
+			RunID string `json:"run_id"`
+		}
+		if jsonv2.Unmarshal(raw, &marker) == nil && runIDRE.MatchString(marker.RunID) {
+			protected[marker.RunID] = true
+		}
+	}
+	return protected, nil
+}
+
+func readRegularBounded(path string, maxBytes int64) (data []byte, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func runSortTime(snap JobSnapshot) time.Time {
+	if snap.FinishedAt != nil {
+		return snap.FinishedAt.UTC()
+	}
+	return snap.StartedAt.UTC()
 }
 
 func (m *Manager) reserveSlotAndMemory(ctx context.Context, reserveMB int, wait bool) (int, error) {

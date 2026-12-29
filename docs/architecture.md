@@ -97,6 +97,17 @@ outer command. `WrapCommand` remains available for custom outer wrapping.
 is unproven) with `stopped: false` and a timeout error wrapping
 `context.DeadlineExceeded`, even if a child traps `SIGTERM` and exits `0`.
 
+`runner.Manager` bounds finished run retention with `max_retained_runs`
+(default `200`, range `1..10000`) and `run_retention_hours` (default `168`,
+range `1..8760`). In-memory `runs` retains at most
+`min(max_retained_runs, 64)` finished entries (older entries load from
+`meta.json` on demand). Disk pruning runs best-effort after a run finishes and
+persists `meta.json`, removing only expired or excess non-symlink run
+directories whose exit is `proven`, while never pruning active runs,
+`state: "running"` directories, `teardown_held` runs, runs referenced by
+`<stateDir>/locks/*.held.json`, or symlinks and unrelated files; non-`ENOENT`
+errors reading `<stateDir>/locks/` skip disk pruning fail-safely.
+
 `runner.ObserveWorkspace` runs bounded read-only `git status --porcelain=v1 -z -uall`
 and `git diff --shortstat` commands before and after each run to record
 supervisor-observed `changed_paths` without trusting worker self-reports.
