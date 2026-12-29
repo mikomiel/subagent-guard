@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const pkgDir = path.resolve(testDir, "..");
+const repoRoot = path.resolve(pkgDir, "..", "..");
+
+test("package.json declares expected Pi package baseline", () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"),
+  );
+  assert.equal(manifest.name, "subagent-guard-pi");
+  assert.equal(manifest.private, true);
+  assert.equal(manifest.license, "Apache-2.0");
+  assert.equal(manifest.type, "module");
+  assert.deepEqual(manifest.keywords, ["pi-package", "subagent-guard"]);
+  assert.deepEqual(manifest.pi, {
+    extensions: ["./extensions"],
+    skills: ["./skills"],
+  });
+  assert.deepEqual(manifest.files, [
+    "extensions/",
+    "skills/",
+    "README.md",
+    "LICENSE",
+  ]);
+  assert.deepEqual(manifest.engines, { node: ">=20" });
+  assert.equal(manifest.dependencies, undefined);
+  assert.equal(manifest.devDependencies, undefined);
+});
+
+test("ESM extension entrypoint loads cleanly", async () => {
+  const mod = await import("../extensions/index.js");
+  assert.equal(typeof mod.default, "function");
+  assert.doesNotThrow(() => mod.default({}));
+});
+
+test("scripts/pack_pi.py produces verified tarball without tests", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-pack-"));
+  try {
+    const version = "0.0.1";
+    const packScript = path.join(repoRoot, "scripts", "pack_pi.py");
+    execFileSync("python3", ["-I", packScript, "--version", version, "--output", tmpDir], {
+      cwd: repoRoot,
+      stdio: "pipe",
+    });
+
+    const tarball = path.join(tmpDir, `subagent-guard-pi-${version}.tgz`);
+    assert.equal(fs.existsSync(tarball), true, "expected packed tarball");
+
+    const entries = execFileSync("tar", ["-tzf", tarball], {
+      encoding: "utf8",
+    })
+      .split("\n")
+      .filter(Boolean);
+
+    for (const required of [
+      "package/package.json",
+      "package/LICENSE",
+      "package/README.md",
+      "package/extensions/index.js",
+      "package/skills/subagent-workflow/SKILL.md",
+    ]) {
+      assert.equal(entries.includes(required), true, `missing ${required}`);
+    }
+
+    assert.equal(
+      entries.some((entry) => entry.startsWith("package/test/") || entry.includes("/test/")),
+      false,
+      "tarball must not include test files",
+    );
+
+    const packedPkg = JSON.parse(
+      execFileSync("tar", ["-xOzf", tarball, "package/package.json"], {
+        encoding: "utf8",
+      }),
+    );
+    assert.equal(packedPkg.name, "subagent-guard-pi");
+    assert.equal(packedPkg.version, version);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

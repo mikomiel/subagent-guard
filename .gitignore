@@ -1,0 +1,8 @@
+.policy-engine/
+__pycache__/
+.estate-identifiers
+/subagent-guard
+/coverage.out
+*.tgz
+integrations/pi/LICENSE
+integrations/pi/node_modules/

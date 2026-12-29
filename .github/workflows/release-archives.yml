@@ -1,0 +1,78 @@
+# These checks are not required, but any failure here stops an automatic merge.
+# A hosted arm64 Mac can stay queued until GitHub cancels the job, so this runs
+# only for a release pull request and for changes to the release build path.
+name: Release archives
+
+on:
+  pull_request:
+    paths:
+      - .release-please-manifest.json
+      - go.mod
+      - go.sum
+      - .github/workflows/release.yml
+      - .github/workflows/release-archives.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  archives:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Go 1.24+ (go 1.27.5) embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
+      # The tag exists only on this runner.
+      - run: git tag v0.0.1
+      - name: Build release archives
+        uses: mikomiel/merge-guard/actions/release-go@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+        with:
+          version: 0.0.1
+          packages: ./cmd/subagent-guard
+          targets: |
+            darwin/amd64
+            darwin/arm64
+          output: ${{ runner.temp }}/archives
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: darwin-archives
+          path: ${{ runner.temp }}/archives/subagent-guard_0.0.1_darwin_*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  macos-archive:
+    needs: archives
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: amd64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      NAME: subagent-guard_0.0.1_darwin_${{ matrix.arch }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: darwin-archives
+      - name: Run the program from the archive
+        run: |
+          tar -xzf "$NAME.tar.gz"
+          "./$NAME/subagent-guard" --version | tee /dev/stderr |
+            jq --exit-status '.name == "subagent-guard" and .version == "0.0.1"'

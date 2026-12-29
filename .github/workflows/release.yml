@@ -1,0 +1,96 @@
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  # Continues a release that failed halfway: run it on the tag.
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - id: verify
+        uses: mikomiel/merge-guard/actions/release-verify@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+
+  binaries:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          # Go reads the version of the program from the tag.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Go 1.24+ (go 1.27.5) embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
+      - name: Build the archives
+        uses: mikomiel/merge-guard/actions/release-go@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+        with:
+          version: ${{ needs.verify.outputs.version }}
+          packages: ./cmd/subagent-guard
+          targets: |
+            linux/amd64
+            linux/arm64
+            darwin/amd64
+            darwin/arm64
+          output: ${{ runner.temp }}/archives
+      # Upload before running the binary, so built code cannot alter the archives.
+      # `finalize` needs this job, so a failed test or smoke check publishes nothing.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-binaries
+          path: ${{ runner.temp }}/archives/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+      - name: Test and pack the Pi integration package
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm --prefix integrations/pi test
+          python3 -I scripts/pack_pi.py --version "$VERSION" --output "$RUNNER_TEMP/pi-archives"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-pi
+          path: ${{ runner.temp }}/pi-archives/subagent-guard-pi-${{ needs.verify.outputs.version }}.tgz
+          if-no-files-found: error
+          overwrite: true
+      - name: Smoke-test the linux/amd64 archive
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          ARCHIVES: ${{ runner.temp }}/archives
+        run: |
+          set -euo pipefail
+          tar --extract --gzip --file "$ARCHIVES/subagent-guard_${VERSION}_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
+          "$RUNNER_TEMP/subagent-guard_${VERSION}_linux_amd64/subagent-guard" --version | tee /dev/stderr |
+            jq --exit-status --arg version "$VERSION" '.name == "subagent-guard" and .version == $version'
+
+  finalize:
+    needs: [verify, binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: mikomiel/merge-guard/actions/release-finalize@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0

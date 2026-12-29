@@ -1,0 +1,29 @@
+{
+  "memory": {
+    "min_available_mib": 1024,
+    "worker_reserve_mib": 512,
+    "node_max_old_space_mib": 384
+  },
+  "workspace": {
+    "root": "/workspace/example",
+    "lock_mode": "exclusive"
+  },
+  "sandbox": {
+    "engine": "bwrap",
+    "fail_closed": true,
+    "read_only_binds": [
+      "/usr",
+      "/lib",
+      "/lib64",
+      "/bin"
+    ]
+  },
+  "hooks": {
+    "pre_start": "/workspace/example/hooks/pre-start.sh",
+    "post_exit": ""
+  },
+  "stream": {
+    "max_tail_lines": 50,
+    "max_line_bytes": 16384
+  }
+}

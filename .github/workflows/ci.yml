@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - id: engine
+        name: Read the merge-guard release that merges here
+        run: |
+          echo "sha=$(sed -nE 's/.*uses: mikomiel\/merge-guard@([0-9a-f]{40}).*/\1/p' .github/workflows/merge-guard-merge.yml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: mikomiel/merge-guard
+          ref: ${{ steps.engine.outputs.sha }}
+          path: .policy-engine
+          persist-credentials: false
+      - name: Check approval and protected paths
+        run: |
+          set -euo pipefail
+          python3 -I scripts/check_policy.py
+          rm -rf .policy-engine
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: mikomiel/merge-guard/actions/go-check@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+        with:
+          targets: |
+            linux/amd64
+            linux/arm64
+            darwin/amd64
+            darwin/arm64
+          test-timeout: 5m
+      - name: Check called code for known vulnerabilities
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --max-time 60 \
+            https://vuln.go.dev/vulndb.zip --output "$RUNNER_TEMP/vulndb.zip"
+          unzip -q "$RUNNER_TEMP/vulndb.zip" -d "$RUNNER_TEMP/vulndb"
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -db "file://$RUNNER_TEMP/vulndb" ./...
+      - name: Test and pack Pi integration package
+        run: |
+          set -euo pipefail
+          npm --prefix integrations/pi test
+          python3 -I scripts/pack_pi.py --version 0.0.1 --output "$RUNNER_TEMP/pi-archives"
+      # Go 1.24+ (go 1.27.5) embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
+      # The tag exists only on this runner.
+      - run: git tag v0.0.1
+      - name: Build release archives
+        uses: mikomiel/merge-guard/actions/release-go@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+        with:
+          version: 0.0.1
+          packages: ./cmd/subagent-guard
+          targets: |
+            linux/amd64
+            linux/arm64
+            darwin/amd64
+            darwin/arm64
+          output: ${{ runner.temp }}/archives
+      - name: Verify version output from archive
+        run: |
+          set -euo pipefail
+          tar --extract --gzip --file "$RUNNER_TEMP/archives/subagent-guard_0.0.1_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
+          "$RUNNER_TEMP/subagent-guard_0.0.1_linux_amd64/subagent-guard" --version | tee /dev/stderr |
+            jq --exit-status '.name == "subagent-guard" and .version == "0.0.1"'
+
+  shared-scan:
+    permissions:
+      contents: read
+    uses: mikomiel/merge-guard/.github/workflows/reusable-public-content.yml@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+    with:
+      check-identifiers: true
+      allow-go-sum-blob-grammar: true
+
+  public-content:
+    needs: shared-scan
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require the shared scan to succeed
+        env:
+          SCAN_RESULT: ${{ needs.shared-scan.result }}
+        run: test "$SCAN_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check tracked files and commit history for private identifiers
+        run: |
+          set -euo pipefail
+          git ls-files -z | xargs -0 cat | python3 -I scripts/check_public.py
+          git log -p | python3 -I scripts/check_public.py
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: never
