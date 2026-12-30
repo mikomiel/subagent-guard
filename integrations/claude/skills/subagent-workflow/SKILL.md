@@ -40,10 +40,14 @@ Every envelope separates two sections:
 Verify completion from `supervisor_evidence`:
 
 - Accept changes only when `state` is `completed` and `exit_state` is `proven`.
-- If `exit_state` is not `proven` or `hooks.teardown_held` is true, the durable
-  writer hold remains. Report the `run_id` and evidence to the operator and ask
-  them to inspect and clear the hold with `subagent-guard unlock`; do not
-  assume the workspace is writable.
+- If `exit_state` is not `proven`, a durable writer hold remains. Report the
+  `run_id` and evidence to the operator; after they verify no orphan process
+  remains they can clear it with
+  `subagent-guard unlock --config <config> --workdir <workdir>`. If
+  `exit_state` is `proven` but `hooks.teardown_held` is true (a failing
+  `post_exit`), the lock was released and no durable hold marker was written,
+  but the run is failed; report that state to the operator. Do not assume a
+  workspace is writable while a hold or live writer exists.
 - Treat `worker_output.final_reply` as a report to check, not as proof.
 
 ## Continue a proven run

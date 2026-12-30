@@ -16,7 +16,9 @@ run in the clients.
    `go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest`).
 2. Create your operator configuration JSON, such as
    `/workspace/example/subagent-guard.json`. See
-   [Configuration reference](configuration.md).
+   [`examples/subagent-guard.json`](../examples/subagent-guard.json),
+   [Scout backend](scout.md), and [Architecture](architecture.md) for field
+   meanings and backend rules.
 3. Confirm the binary starts the server:
 
    ```sh
@@ -84,9 +86,10 @@ Open the configuration file:
 ```
 
 Restart Claude Desktop after saving. An app started from the Dock or an
-application menu may not see environment variables exported in a shell; use
-client configuration that sets `api_key_env` explicitly or start the client
-from an environment that has them.
+application menu may not see environment variables exported in a shell. The
+client must pass the variable named by the role's `api_key_env` into the server
+process (for example through its `env` block, or by launching the client from
+an environment that already sets it).
 
 ## Cursor
 
@@ -162,5 +165,6 @@ Add to `opencode.json`:
   launched the MCP server. Point them only at operator-reviewed executables.
 - The server writes diagnostics and panic logs only to stderr. Enable stderr
   display in the client when startup fails.
-- See [Troubleshooting](troubleshooting.md) for startup, configuration, and
-  lock-recovery guidance.
+- See [MCP server](mcp.md), [Architecture](architecture.md), and
+  [Security policy](../SECURITY.md) for startup contracts, writer-lock recovery
+  with `unlock`, and trust boundaries.
