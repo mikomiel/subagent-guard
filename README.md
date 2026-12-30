@@ -1,5 +1,8 @@
 # subagent-guard
 
+[![CI](https://github.com/mikomiel/subagent-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/mikomiel/subagent-guard/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/mikomiel/subagent-guard)](LICENSE)
+
 `subagent-guard` is a low-RAM Go worker supervisor for coding-agent background delegation. It is designed to supervise background worker processes with:
 
 - `/proc/meminfo` `MemAvailable` admission guards and explicit heap caps for Node workers.
@@ -66,5 +69,8 @@ subagent-guard --help
 - [Pi integration](integrations/pi/README.md) — zero-dependency Pi extension and skill package.
 - [Contributing](CONTRIBUTING.md) — local checks, review policy, fork-PR CI workflow, and release flow.
 - [Security](SECURITY.md) — supported versions, private vulnerability reporting, and trust boundaries.
+- [Agent-assisted setup](docs/agent-setup.md) — pinned prompts that guide a coding agent through installation, configuration, preflight, and a first run.
+- [When to use subagent-guard](docs/comparison.md) — good fit, non-goals, and comparison with simpler delegation options.
+- [Benchmarks](docs/benchmarks.md) — how to run the scout benchmark and measure live memory without fabricated numbers.
 - [Code of conduct](CODE_OF_CONDUCT.md) — participation standards.
 - [License](LICENSE) — Apache-2.0.
