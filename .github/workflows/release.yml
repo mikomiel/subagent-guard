@@ -203,6 +203,23 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify the versioned image before registry publication
+        env:
+          IMAGE: ghcr.io/mikomiel/subagent-guard
+          VERSION: ${{ needs.verify.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          echo "$IMAGE:$VERSION resolves to $digest"
+          gh attestation verify "oci://$IMAGE@$digest" \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle-from-oci \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA"
+          printed="$(docker run --rm --network none --read-only --cap-drop=ALL "$IMAGE@$digest" --version)"
+          test "$printed" = "{\"name\":\"subagent-guard\",\"version\":\"$VERSION\"}"
       - name: Publish server.json to the MCP registry
         env:
           VERSION: ${{ needs.verify.outputs.version }}
