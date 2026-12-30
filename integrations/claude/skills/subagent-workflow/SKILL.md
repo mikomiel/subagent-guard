@@ -19,11 +19,12 @@ config path, executable, or hook through tool arguments.
    A `command` role runs its fixed operator-configured command and does not
    receive the prompt; use prompt-based delegation with `pi` and `scout` roles.
 3. Treat `readonly: true` as intent, not enforced confinement. For `pi` and
-   `command`, omitting `sandbox` disables Bubblewrap and the writer lock even
-   when `readonly` is true. Run readonly roles in parallel against the same
-   workdir only for `backend: "scout"` (enforced `os.Root` confinement) or
-   when the operator confirms the role is sandboxed and readonly; otherwise
-   isolate runs into disjoint workdirs or run them serially.
+   `command`, omitting `sandbox` disables Bubblewrap; writable roles still
+   acquire the writer lock, while readonly roles skip it regardless of sandbox
+   configuration. Run readonly roles in parallel against the same workdir only
+   for `backend: "scout"` (enforced `os.Root` confinement) or when the operator
+   confirms the role is sandboxed and readonly; otherwise isolate runs into
+   disjoint workdirs or run them serially.
 4. Give concurrent writable roles disjoint workdirs. The writer lock excludes
    identical canonical workdirs only, not overlapping ancestor and descendant
    trees, so the supervisor does not enforce tree exclusion.

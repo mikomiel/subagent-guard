@@ -30,7 +30,12 @@ func TestClaudePluginManifestAndSkill(t *testing.T) {
 				Source string `json:"source"`
 				URL    string `json:"url"`
 			} `json:"source"`
+			Strict     bool     `json:"strict"`
 			Skills     []string `json:"skills"`
+			UserConfig map[string]struct {
+				Type     string `json:"type"`
+				Required bool   `json:"required"`
+			} `json:"userConfig"`
 			MCPServers map[string]struct {
 				Command string   `json:"command"`
 				Args    []string `json:"args"`
@@ -50,12 +55,25 @@ func TestClaudePluginManifestAndSkill(t *testing.T) {
 	if len(plugin.Skills) != 1 || plugin.Skills[0] != "./integrations/claude/skills/subagent-workflow" {
 		t.Fatalf("unexpected plugin skills: %v", plugin.Skills)
 	}
+	if plugin.Strict {
+		t.Fatal("plugin strict must be false")
+	}
+	config, ok := plugin.UserConfig["config_path"]
+	if !ok || config.Type != "string" || !config.Required {
+		t.Fatalf("unexpected plugin userConfig: %+v", plugin.UserConfig)
+	}
 	server, ok := plugin.MCPServers["subagent-guard"]
-	if !ok || server.Command != "subagent-guard" || len(server.Args) == 0 || server.Args[0] != "mcp" {
+	if !ok || server.Command != "subagent-guard" {
 		t.Fatalf("unexpected plugin mcp server: %+v", plugin.MCPServers)
 	}
-	if !strings.Contains(strings.Join(server.Args, " "), "${user_config.config_path}") {
-		t.Fatalf("plugin mcp args must reference config_path: %v", server.Args)
+	wantArgs := []string{"mcp", "--config", "${user_config.config_path}"}
+	if len(server.Args) != len(wantArgs) {
+		t.Fatalf("plugin mcp args = %v, want %v", server.Args, wantArgs)
+	}
+	for i := range wantArgs {
+		if server.Args[i] != wantArgs[i] {
+			t.Fatalf("plugin mcp args = %v, want %v", server.Args, wantArgs)
+		}
 	}
 
 	text := string(raw)

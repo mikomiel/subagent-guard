@@ -6,9 +6,12 @@ and accepts no executable, configuration, or hook path overrides over MCP, so
 each client entry names the operator configuration file explicitly.
 
 All examples use synthetic paths (`/workspace/example`) and a placeholder
-configuration. Replace them with your real config path. The formats were
-checked against each client's documentation in December 2026; examples are not
-run in the clients.
+configuration path (`/etc/subagent-guard/subagent-guard.json`). Replace them
+with your real paths. Keep the operator configuration and hook executables
+outside every workspace root granted to a writable role: a workspace worker
+could otherwise modify the configuration or a hook and change what the
+supervisor runs on the next start. The formats were checked against each
+client's documentation in December 2026; examples are not run in the clients.
 
 ## Prerequisites
 
@@ -20,15 +23,18 @@ every `subagent_spawn` will fail admission.
 
 1. Install the `subagent-guard` binary (release archive or
    `go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest`).
-2. Create your operator configuration JSON, such as
-   `/workspace/example/subagent-guard.json`. See
+2. Create your operator configuration JSON outside your workspaces, such as
+   `/etc/subagent-guard/subagent-guard.json`. Set top-level
+   `sandbox.allowed_workdir_roots` to the workspace roots you want workers to
+   use (for example `["/workspace/example/project"]`), and keep hook
+   executables outside those roots. See
    [`examples/subagent-guard.json`](../examples/subagent-guard.json),
-   [Scout backend](scout.md), and [Architecture](architecture.md) for field
-   meanings and backend rules.
+   [Configuration](configuration.md), [Scout backend](scout.md), and
+   [Architecture](architecture.md) for field meanings and backend rules.
 3. Confirm the binary starts the server:
 
    ```sh
-   subagent-guard mcp --config /workspace/example/subagent-guard.json
+   subagent-guard mcp --config /etc/subagent-guard/subagent-guard.json
    ```
 
    It waits on stdin for MCP messages; press Ctrl-D to exit. If the client
@@ -53,7 +59,7 @@ Add the server with the CLI:
 
 ```sh
 claude mcp add --transport stdio subagent-guard -- \
-  subagent-guard mcp --config /workspace/example/subagent-guard.json
+  subagent-guard mcp --config /etc/subagent-guard/subagent-guard.json
 ```
 
 Or add `.mcp.json` at the repository root:
@@ -63,7 +69,7 @@ Or add `.mcp.json` at the repository root:
   "mcpServers": {
     "subagent-guard": {
       "command": "subagent-guard",
-      "args": ["mcp", "--config", "/workspace/example/subagent-guard.json"]
+      "args": ["mcp", "--config", "/etc/subagent-guard/subagent-guard.json"]
     }
   }
 }
@@ -88,7 +94,7 @@ stdio server, but worker admission still needs a Linux host with
   "mcpServers": {
     "subagent-guard": {
       "command": "/full/path/to/subagent-guard",
-      "args": ["mcp", "--config", "/workspace/example/subagent-guard.json"]
+      "args": ["mcp", "--config", "/etc/subagent-guard/subagent-guard.json"]
     }
   }
 }
@@ -111,7 +117,7 @@ project:
     "subagent-guard": {
       "type": "stdio",
       "command": "subagent-guard",
-      "args": ["mcp", "--config", "/workspace/example/subagent-guard.json"]
+      "args": ["mcp", "--config", "/etc/subagent-guard/subagent-guard.json"]
     }
   }
 }
@@ -127,7 +133,7 @@ Add to `.vscode/mcp.json`:
     "subagent-guard": {
       "type": "stdio",
       "command": "subagent-guard",
-      "args": ["mcp", "--config", "/workspace/example/subagent-guard.json"]
+      "args": ["mcp", "--config", "/etc/subagent-guard/subagent-guard.json"]
     }
   }
 }
@@ -140,7 +146,7 @@ Add to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.subagent-guard]
 command = "subagent-guard"
-args = ["mcp", "--config", "/workspace/example/subagent-guard.json"]
+args = ["mcp", "--config", "/etc/subagent-guard/subagent-guard.json"]
 ```
 
 ## OpenCode
@@ -156,7 +162,7 @@ Add to `opencode.json`:
         "subagent-guard",
         "mcp",
         "--config",
-        "/workspace/example/subagent-guard.json"
+        "/etc/subagent-guard/subagent-guard.json"
       ]
     }
   }

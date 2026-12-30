@@ -13,7 +13,11 @@ go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest
 The binary must be on the `PATH` of the shell that starts Claude Code on a
 Linux host with readable `/proc/meminfo` (every backend, including `scout`,
 fails admission otherwise). You also need an operator configuration JSON file,
-such as `/workspace/example/subagent-guard.json`.
+such as `/etc/subagent-guard/subagent-guard.json`, kept outside every
+worker-writable workspace root and hook directory. Set top-level
+`sandbox.allowed_workdir_roots` to your workspace roots and keep hook
+executables outside them; a writable worker that can modify its configuration
+or hooks could change what the supervisor executes on the next start.
 
 ## Install
 
@@ -32,7 +36,7 @@ Start `claude` and run:
 
 | Field | What to enter |
 | --- | --- |
-| Configuration file | Absolute path to your `subagent-guard` JSON configuration, such as `/workspace/example/subagent-guard.json` |
+| Configuration file | Absolute path to your `subagent-guard` JSON configuration outside writable workspace roots, such as `/etc/subagent-guard/subagent-guard.json` |
 
 Restart Claude Code, then check the server with `/mcp`. The plugin starts
 `subagent-guard mcp --config <your path>` over stdio.
