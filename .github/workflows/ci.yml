@@ -21,6 +21,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - id: engine
         name: Read the merge-guard release that merges here
         run: |
@@ -36,11 +37,57 @@ jobs:
           set -euo pipefail
           python3 -I scripts/check_policy.py
           rm -rf .policy-engine
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      # No Go or Pi test reads root markdown or docs/. Skip Go, govulncheck, Pi, and archive steps on docs-only PRs.
+      - id: code-filter
+        name: Decide whether to run code checks and archive builds
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          run_code=true
+          if [ "$EVENT_NAME" = "pull_request" ] &&
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+            [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+            git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null &&
+            git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            diff_file=$(mktemp "$RUNNER_TEMP/changed-files.XXXXXX")
+            trap 'rm -f "$diff_file"' EXIT
+            if git -c core.quotepath=false diff --name-only --no-renames -z "${BASE_SHA}...${HEAD_SHA}" > "$diff_file" &&
+              [ -s "$diff_file" ]; then
+              run_code=false
+              while IFS= read -r -d '' file; do
+                case "$file" in
+                  README.md|CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|CODE_OF_CONDUCT.md|docs/*.md|docs/*.svg)
+                    ;;
+                  *)
+                    run_code=true
+                    break
+                    ;;
+                esac
+              done < "$diff_file"
+            fi
+          fi
+          echo "run_code=$run_code" >> "$GITHUB_OUTPUT"
+      - if: steps.code-filter.outputs.run_code == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - uses: mikomiel/merge-guard/actions/go-check@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
+      - id: go-cache
+        name: Restore Go caches
+        if: steps.code-filter.outputs.run_code == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
+          restore-keys: ${{ runner.os }}-go-
+      - if: steps.code-filter.outputs.run_code == 'true'
+        uses: mikomiel/merge-guard/actions/go-check@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
         with:
           targets: |
             linux/amd64
@@ -49,6 +96,7 @@ jobs:
             darwin/arm64
           test-timeout: 5m
       - name: Check called code for known vulnerabilities
+        if: steps.code-filter.outputs.run_code == 'true'
         run: |
           set -euo pipefail
           curl --fail --location --silent --show-error --max-time 60 \
@@ -56,14 +104,17 @@ jobs:
           unzip -q "$RUNNER_TEMP/vulndb.zip" -d "$RUNNER_TEMP/vulndb"
           go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -db "file://$RUNNER_TEMP/vulndb" ./...
       - name: Test and pack Pi integration package
+        if: steps.code-filter.outputs.run_code == 'true'
         run: |
           set -euo pipefail
           npm --prefix integrations/pi test
           python3 -I scripts/pack_pi.py --version 0.0.1 --output "$RUNNER_TEMP/pi-archives"
       # Go 1.24+ (go 1.27.5) embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
       # The tag exists only on this runner.
-      - run: git tag v0.0.1
+      - if: steps.code-filter.outputs.run_code == 'true'
+        run: git tag v0.0.1
       - name: Build release archives
+        if: steps.code-filter.outputs.run_code == 'true'
         uses: mikomiel/merge-guard/actions/release-go@9d474725e7ae5af4f90868de7e9c33be24eaaae9  # v0.22.0
         with:
           version: 0.0.1
@@ -75,11 +126,21 @@ jobs:
             darwin/arm64
           output: ${{ runner.temp }}/archives
       - name: Verify version output from archive
+        if: steps.code-filter.outputs.run_code == 'true'
         run: |
           set -euo pipefail
           tar --extract --gzip --file "$RUNNER_TEMP/archives/subagent-guard_0.0.1_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
           "$RUNNER_TEMP/subagent-guard_0.0.1_linux_amd64/subagent-guard" --version | tee /dev/stderr |
             jq --exit-status '.name == "subagent-guard" and .version == "0.0.1"'
+      - name: Save Go caches
+        if: steps.code-filter.outputs.run_code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
 
   shared-scan:
     permissions:
