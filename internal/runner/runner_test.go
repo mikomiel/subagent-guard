@@ -1874,7 +1874,7 @@ func TestManagerScoutStopMidToolLoopAndContinue(t *testing.T) {
 	t.Parallel()
 
 	workDir := t.TempDir()
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	chunk := bytes.Repeat([]byte("line of searchable example text\n"), 2048)
 	for i := range 32 {
 		name := fmt.Sprintf("haystack-%02d.txt", i)
