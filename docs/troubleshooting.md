@@ -102,9 +102,12 @@ Increase `timeout_s` or stop the run explicitly if a stop state is required.
 
 ## Scout errors
 
-- `scout backend requires network access (allow_network=false...)`: either set
-  `sandbox.allow_network: true` (or unset) or set the role's
-  `allow_network: true`.
+- `scout backend requires network access (allow_network=false...)`: set
+  `allow_network: true` on the scout role itself. That works whether the role
+  explicitly set `false` or inherits `sandbox.allow_network`, whose default is
+  `false` when the sandbox block is present. Unsetting `sandbox.allow_network`
+  does not grant access, and an explicit role `allow_network: false` overrides a
+  global `true`.
 - `scout api_key_env "NAME" is not set` or `is empty`: export the named variable
   in the environment that runs `subagent-guard`, or omit `api_key_env` for an
   unauthenticated loopback endpoint.

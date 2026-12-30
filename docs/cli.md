@@ -1,8 +1,9 @@
 # Command line reference
 
-`subagent-guard` is a single binary with subcommands. Machine-readable JSON is
-written to `stdout` as one line; human diagnostics are written to `stderr`.
-Nothing else is written to `stdout`, so callers can decode it directly.
+`subagent-guard` is a single binary with subcommands. For the JSON-emitting
+commands below, machine-readable JSON is written to `stdout` as one line and
+human diagnostics are written to `stderr`. (`--help` writes usage to `stdout`,
+and `mcp` carries MCP protocol traffic on `stdout`.)
 
 ```sh
 subagent-guard [options] [command]
@@ -43,9 +44,12 @@ Starts one worker and blocks until it finishes.
 
 On success it prints one run snapshot (JSON, see below) and exits `0` only when
 `state` is `"completed"`. If the run fails, times out, is stopped, or is
-unproven, the snapshot is still printed when a run ID was allocated, a
-diagnostic is written to `stderr` for errors, and the exit code is `1`.
-Admission refusals before a run ID exists write only `stderr` and exit `1`.
+unproven, the snapshot is still printed when a run ID was allocated and the
+exit code is `1`. A runtime error may also print a diagnostic on `stderr`, but
+an ordinary worker failure or timeout can be recorded only in the snapshot's
+`error`, `state`, and `exit_state` fields, so callers must inspect the JSON
+even when `stderr` is empty. Admission refusals before a run ID exists write
+`stderr` and exit `1`.
 
 ## `continue`
 
@@ -54,26 +58,52 @@ subagent-guard continue --config PATH --run-id ID --prompt TEXT \
   [--workdir DIR] [--wait-memory]
 ```
 
-Starts a new run seeded from a proven completed parent run's saved
-`session.jsonl`, then waits for it and prints the new snapshot.
+Starts a new run seeded from a settled parent run's saved `session.jsonl`, then
+waits for it and prints the new snapshot.
 
 - `--workdir` overrides the parent workdir.
-- The parent must exist, be settled, and have `exit_state: "proven"`; otherwise
-  the command exits `1` and prints the reason on `stderr`.
+- The parent must exist, not be running, and have `exit_state: "proven"`; a
+  proven completed, failed, or stopped parent is accepted. Use a session-backed
+  role (`pi` or `scout`) whose saved session is usable; `command` roles run a
+  fixed command and do not use the prompt or session.
 - Exit code `0` requires the continued run to reach `state: "completed"`.
+
+## `check`
+
+```sh
+subagent-guard check [--config PATH]
+```
+
+Validates the configuration and local paths offline, then prints one JSON
+report and exits `0` when every check passed, `1` when a check failed or output
+could not be written, or `2` on usage errors or a missing config. `--config`
+falls back to `SUBAGENT_GUARD_CONFIG`. See
+[Preflight and diagnostics](preflight.md) for check names and the report shape.
+
+## `doctor`
+
+```sh
+subagent-guard doctor [--config PATH]
+```
+
+Runs every offline check plus live host checks (platform, `/proc/meminfo`,
+Bubblewrap version, and an unprivileged user-namespace probe), prints one JSON
+report, and uses the same exit codes and config fallback as `check`. See
+[Preflight and diagnostics](preflight.md).
 
 ## `status`
 
 ```sh
 subagent-guard status --config PATH --run-id ID
+subagent-guard status --config PATH --all
 ```
 
-Prints the live or persisted run snapshot for `ID` as JSON and exits `0`. A
-missing or invalid run ID exits `1` with the reason on `stderr`.
-
-The MCP `subagent_status` tool with `run_id` omitted lists all known runs and
-configured role summaries; use the MCP server for that list view when the CLI
-requires `--run-id`.
+With `--run-id ID`, prints the live or persisted run snapshot for `ID` as JSON
+and exits `0`; a missing or invalid run ID exits `1` with the reason on
+`stderr`. Without `--run-id` (or with `--all`), prints an object with `runs`
+(every active and persisted snapshot) and `roles` (configured role summaries)
+and exits `0`, matching the MCP `subagent_status` tool when `run_id` is
+omitted. Passing both `--run-id` and `--all` exits `2`.
 
 ## `unlock`
 

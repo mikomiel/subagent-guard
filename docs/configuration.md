@@ -6,7 +6,9 @@ numbers are rejected. Integer fields treat `0` as "use the default"; other
 lower or upper bounds fail validation. Examples use synthetic paths such as
 `/workspace/example`.
 
-The file is passed with `--config` or `SUBAGENT_GUARD_CONFIG`:
+The file is passed with `--config`. `mcp`, `check`, and `doctor` also fall back
+to `SUBAGENT_GUARD_CONFIG`; `run`, `continue`, `status`, and `unlock` require
+`--config`:
 
 ```sh
 subagent-guard run --config /workspace/example/subagent-guard.json \
@@ -22,7 +24,7 @@ subagent-guard run --config /workspace/example/subagent-guard.json \
 | `max_output_bytes` | integer | `65536` | `1024..16777216`. Cap on reduced worker output kept in memory for the run summary. |
 | `grace_period_ms` | integer | `3000` | `50..60000`. Grace window between `SIGTERM` and `SIGKILL` for process groups and hooks. |
 | `state_dir` | string | `<os.TempDir()>/subagent-guard-<uid>` | Non-whitespace, no NUL bytes. Stores per-run directories, logs, metadata, and writer lock files (`0700` directories, `0600` files). Relative paths resolve against the process working directory. |
-| `cgroup_memory_max` | boolean | `false` | When true, wraps the worker command with `systemd-run --user --scope -p MemoryMax=<max_heap_mb + 64>M` outside Bubblewrap. |
+| `cgroup_memory_max` | boolean | `false` | When true, wraps `pi` and `command` worker commands with `systemd-run --user --scope -p MemoryMax=<max_heap_mb + 64>M` outside Bubblewrap. `scout` runs in-process and is not wrapped. |
 | `sandbox` | object | omitted: disabled | Omitting the whole block sets `sandbox.enabled` to `false` (unconfined for `command` and `pi` roles). A present block defaults `sandbox.enabled` to `true` and fails closed. `null` is rejected. |
 | `hooks` | object | disabled, `timeout_s: 30` | Optional `pre_start` and `post_exit` executables. `null` is rejected. |
 | `roles` | object | required | Non-empty map of role name to role object. Names match `^[a-z0-9][a-z0-9_-]{0,63}$`. |
@@ -83,7 +85,7 @@ Every role requires a `backend`: `pi`, `command`, or `scout`.
 | `allow_network` | boolean | unset (inherit `sandbox.allow_network`) | Overrides sandbox network access for this role. `scout` fails closed when this is `false`, or when `sandbox.enabled` is true and the effective value is false. |
 | `env_allowlist` | string array | empty | Additional environment variable names forwarded for this role. |
 | `tools` | string array | `scout`: `read`, `grep`, `find`, `ls`; `pi`: unset | Names match `[a-zA-Z0-9_.-]+`. With `pi`, passed as `--tools`. With `scout`, only `read`, `grep`, `find`, and `ls` are accepted. |
-| `max_heap_mb` | integer | `512` for `pi`/`command`; `64` for `scout` | `64..65536`. Reserved in the memory admission check, applied to `NODE_OPTIONS`, and used for `cgroup_memory_max`. |
+| `max_heap_mb` | integer | `512` for `pi`/`command`; `64` for `scout` | `64..65536`. Reserved in the memory admission check for every backend. For `pi`/`command` it is also enforced through `NODE_OPTIONS=--max-old-space-size` and, when `cgroup_memory_max` is true, `systemd-run`; `scout` runs in-process and only reserves it during admission. |
 | `timeout_s` | integer | `300` | `1..86400`. Per-run timeout. A timeout settles the run as failed (or unproven) with `stopped: false`, not as an explicit stop. |
 
 ## State directory layout
