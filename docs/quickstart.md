@@ -66,15 +66,18 @@ the supervisor's own observations, not anything the worker claims:
 - `stderr_path`, `output_path`, and `session_path`: run artifacts under the
   state directory.
 
-List runs and configured roles at any time:
+Inspect the run later by ID with the CLI:
 
 ```sh
-subagent-guard status --config /workspace/example/quickstart.json --all
+subagent-guard status --config /workspace/example/quickstart.json --run-id <run_id>
 ```
 
-To stop a running worker or clear an unproven-exit writer hold, use
-`subagent-guard unlock --config ... --workdir ...` after confirming no orphan
-process remains; see [MCP server](mcp.md).
+Over MCP, `subagent_status` without `run_id` lists all known runs and configured
+role summaries, and `subagent_stop` stops a running worker; see
+[MCP server](mcp.md). To clear a durable unproven-exit writer hold after
+confirming no orphan process remains, use
+`subagent-guard unlock --config ... --workdir ...`; `unlock` only removes the
+held marker and does not stop a running worker.
 
 ## 3. Run the repository demo
 

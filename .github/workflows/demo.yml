@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - examples/demo/**
-      - examples/example_test.go
+      - internal/config/examples_test.go
       - internal/runner/**
       - cmd/**
       - go.mod
