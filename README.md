@@ -54,6 +54,7 @@ subagent-guard --help
 
 ## Documentation and policies
 
+- [Prestart checks](docs/preflight.md) — offline `check`, live `doctor`, and `status --all` diagnostics.
 - [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
 - [Pure-Go scout backend](docs/scout.md) — optional `backend: "scout"` read-only Go runner, `os.Root` confinement, HTTP hardening, and benchmark.
 - [MCP server](docs/mcp.md) — `subagent-guard mcp` stdio server, tool contracts, `unlock` CLI, and MCP Tasks evaluation.
