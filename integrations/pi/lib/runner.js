@@ -2,12 +2,13 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { findBlockingWriter } from "./guard.js";
+import { findBlockingWriter, isWriterBlocking } from "./guard.js";
 import { sanitizeSingleLine } from "./ui.js";
 
 export const DEFAULT_STARTUP_CHECK_MS = 120;
 export const DEFAULT_TICK_INTERVAL_MS = 500;
 export const DEFAULT_STOP_GRACE_MS = 4000;
+export const DEFAULT_MAX_SESSION_RUNS = 200;
 
 const STARTUP_POLL_MS = 15;
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
@@ -215,6 +216,10 @@ export function createRunSupervisor(options = {}) {
     Number.isFinite(options.stopGraceMs) && options.stopGraceMs >= 0
       ? options.stopGraceMs
       : DEFAULT_STOP_GRACE_MS;
+  const maxSessionRuns =
+    Number.isInteger(options.maxSessionRuns) && options.maxSessionRuns > 0
+      ? options.maxSessionRuns
+      : DEFAULT_MAX_SESSION_RUNS;
   const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
   const onRunSettled = typeof options.onRunSettled === "function" ? options.onRunSettled : () => {};
   const onWidgetDirty = typeof options.onWidgetDirty === "function" ? options.onWidgetDirty : () => {};
@@ -558,11 +563,34 @@ export function createRunSupervisor(options = {}) {
     }
     run.finishedAtMs = nowFn();
     stopTickerIfIdle();
+    pruneSessionRuns();
     onWidgetDirty();
     run.resolveSettled(run);
 
     if (!run.inStartupCheck && !run.startupRejected && !run.wakeupRetired && !run.stoppedByTool) {
       onRunSettled(run);
+    }
+  }
+
+  function pruneSessionRuns() {
+    while (runs.length > maxSessionRuns) {
+      let evictIdx = -1;
+      let evictTime = Infinity;
+      for (let i = 0; i < runs.length; i += 1) {
+        const candidate = runs[i];
+        if (candidate.state === "running" || isWriterBlocking(candidate)) {
+          continue;
+        }
+        const ts = candidate.finishedAtMs ?? candidate.startedAtMs ?? 0;
+        if (evictIdx < 0 || ts < evictTime) {
+          evictIdx = i;
+          evictTime = ts;
+        }
+      }
+      if (evictIdx < 0) {
+        break;
+      }
+      removeRun(runs[evictIdx]);
     }
   }
 

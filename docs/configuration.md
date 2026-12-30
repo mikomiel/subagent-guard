@@ -23,6 +23,8 @@ subagent-guard run --config /workspace/example/subagent-guard.json \
 | `min_available_mb` | integer | `1024` | `>= 64`. `MemAvailable` from `/proc/meminfo` must be at least this plus the summed `max_heap_mb` reserve of active and incoming runs. |
 | `max_output_bytes` | integer | `65536` | `1024..16777216`. Cap on reduced worker output kept in memory for the run summary. |
 | `grace_period_ms` | integer | `3000` | `50..60000`. Grace window between `SIGTERM` and `SIGKILL` for process groups and hooks. |
+| `max_retained_runs` | integer | `200` | `1..10000`. Maximum finished runs kept on disk (in-memory cache retains at most `min(max_retained_runs, 64)` finished entries; older entries load from `meta.json` on demand). Active, `state: "running"`, unproven, `teardown_held`, pinned `continue` parent, and `.held.json`-referenced runs are never pruned. |
+| `run_retention_hours` | integer | `168` | `1..8760`. Maximum age in hours for finished proven runs on disk before best-effort pruning removes them. Protected runs are never pruned. |
 | `state_dir` | string | `<os.TempDir()>/subagent-guard-<uid>` | Absolute non-root path, non-whitespace, no NUL bytes. Stores per-run directories, logs, metadata, and writer lock files. Missing directories are created `0700` and files `0600`; pre-existing `state_dir`, `runs/`, and `locks/` entries must be non-symlink directories owned by the effective user with no group or other permission bits, or runs and preflight fail closed. |
 | `cgroup_memory_max` | boolean | `false` | When true, wraps `pi` and `command` worker commands with `systemd-run --user --scope -p MemoryMax=<max_heap_mb + 64>M` outside Bubblewrap. `scout` runs in-process and is not wrapped. |
 | `sandbox` | object | omitted: disabled | Omitting the whole block sets `sandbox.enabled` to `false` (unconfined for `command` and `pi` roles). A present block defaults `sandbox.enabled` to `true` and fails closed. `null` is rejected. |
@@ -104,6 +106,7 @@ runs/<run_id>/child/          child mount, session.jsonl, or scout session
 runs/<run_id>/stage/          ephemeral role config (removed on teardown)
 locks/<sha256>.lock           0600 writer lock file
 locks/<sha256>.held.json      durable 0600 unproven-exit marker
+locks/retention.lock          0600 cross-process retention lock
 ```
 
 Run directories are created `0700`. Writer locks are keyed by the canonical

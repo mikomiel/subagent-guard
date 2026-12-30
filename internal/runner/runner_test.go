@@ -2632,6 +2632,648 @@ func TestManagerTimeoutStateClassification(t *testing.T) {
 	})
 }
 
+func TestManagerBoundedRunRetention(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	writeSyntheticRun := func(t *testing.T, stateDir string, snap JobSnapshot) string {
+		t.Helper()
+		runsDir := filepath.Join(stateDir, "runs")
+		runDir := filepath.Join(runsDir, snap.RunID)
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{stateDir, runsDir, runDir} {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeMetaAtomic(filepath.Join(runDir, "meta.json"), snap); err != nil {
+			t.Fatal(err)
+		}
+		return runDir
+	}
+
+	t.Run("in_memory_cap_preserves_disk_status_and_continue", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		curTime := baseTime
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     2,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   200,
+				RunRetentionHours: 168,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		var oldestID string
+		for i := range 67 {
+			snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+			if err != nil {
+				t.Fatalf("run %d error = %v", i, err)
+			}
+			if i == 0 {
+				oldestID = snap.RunID
+			}
+		}
+
+		mgr.mu.Lock()
+		inMem := len(mgr.runs)
+		_, oldestInMem := mgr.runs[oldestID]
+		mgr.mu.Unlock()
+		if inMem != maxInMemoryFinishedRuns {
+			t.Fatalf("len(mgr.runs) = %d, want %d", inMem, maxInMemoryFinishedRuns)
+		}
+		if oldestInMem {
+			t.Fatalf("oldest run %s should have been evicted from memory", oldestID)
+		}
+
+		entries, err := os.ReadDir(filepath.Join(stateDir, "runs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 67 {
+			t.Fatalf("disk runs = %d, want 67", len(entries))
+		}
+		loaded, err := mgr.Status(oldestID)
+		if err != nil || loaded.RunID != oldestID || loaded.State != StateCompleted {
+			t.Fatalf("Status(oldest) = %+v err=%v", loaded, err)
+		}
+		cont, err := mgr.Continue(context.Background(), ContinueRequest{ParentRunID: oldestID})
+		if err != nil {
+			t.Fatalf("Continue(oldest) error = %v", err)
+		}
+		cont, err = mgr.Wait(context.Background(), cont.RunID)
+		if err != nil || cont.State != StateCompleted || cont.ParentRunID != oldestID {
+			t.Fatalf("Wait(continued) = %+v err=%v", cont, err)
+		}
+	})
+
+	t.Run("disk_count_and_age_limits", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		curTime := baseTime
+		advance := func(d time.Duration) {
+			mu.Lock()
+			curTime = curTime.Add(d)
+			mu.Unlock()
+		}
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     1,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   3,
+				RunRetentionHours: 24,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		ids := make([]string, 0, 5)
+		for i := range 5 {
+			snap, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+			if err != nil {
+				t.Fatalf("run %d error = %v", i, err)
+			}
+			ids = append(ids, snap.RunID)
+		}
+		for _, oldID := range ids[:2] {
+			if _, err := os.Stat(filepath.Join(stateDir, "runs", oldID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("excess old run %s still on disk: err=%v", oldID, err)
+			}
+		}
+		for _, keptID := range ids[2:] {
+			if _, err := os.Stat(filepath.Join(stateDir, "runs", keptID)); err != nil {
+				t.Fatalf("recent run %s missing from disk: err=%v", keptID, err)
+			}
+		}
+
+		// Advance past RunRetentionHours (24h); all 3 previously kept runs must expire.
+		advance(25 * time.Hour)
+		fresh, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if err != nil {
+			t.Fatalf("fresh run error = %v", err)
+		}
+		for _, expiredID := range ids[2:] {
+			if _, err := os.Stat(filepath.Join(stateDir, "runs", expiredID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expired run %s still on disk: err=%v", expiredID, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "runs", fresh.RunID)); err != nil {
+			t.Fatalf("fresh run %s missing from disk: err=%v", fresh.RunID, err)
+		}
+		mgr.mu.Lock()
+		inMem := len(mgr.runs)
+		mgr.mu.Unlock()
+		if inMem != 1 {
+			t.Fatalf("len(mgr.runs) after age pruning = %d, want 1", inMem)
+		}
+	})
+
+	t.Run("protects_active_held_unproven_running_symlinks_and_unrelated", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		outsideDir := t.TempDir()
+		keepFile := filepath.Join(outsideDir, "keep.txt")
+		if err := os.WriteFile(keepFile, []byte("keep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		baseTime := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		oldFinished := baseTime.Add(time.Minute)
+		var mu sync.Mutex
+		curTime := baseTime
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     2,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 1,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok":      {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+					"sleeper": {Backend: "command", Command: []string{"/bin/sh", "-c", "sleep 10"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 20},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		runningID := "100000000000000000000001"
+		unprovenID := "100000000000000000000002"
+		heldHookID := "100000000000000000000003"
+		heldMarkerID := "100000000000000000000004"
+		badMetaID := "100000000000000000000005"
+		symlinkID := "100000000000000000000006"
+
+		writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: runningID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateRunning, ExitCode: -1, ExitState: procgroup.ExitUnproven,
+			ChangedPaths: []string{}, StartedAt: baseTime,
+		})
+		writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: unprovenID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateUnproven, ExitCode: -1, ExitState: procgroup.ExitUnproven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: heldHookID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateFailed, ExitCode: 0, ExitState: procgroup.ExitProven,
+			Hooks:        HookDiag{PostExit: hooks.StatusFailed, TeardownHeld: true},
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: heldMarkerID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+
+		locksDir := filepath.Join(stateDir, "locks")
+		if err := os.MkdirAll(locksDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locksDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		markerBody := fmt.Sprintf(`{"run_id":%q,"workdir":%q,"held_at":"2026-03-01T00:01:00Z","reason":"unproven_exit"}`+"\n", heldMarkerID, workDir)
+		if err := os.WriteFile(filepath.Join(locksDir, "abc123.held.json"), []byte(markerBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		badMetaDir := filepath.Join(stateDir, "runs", badMetaID)
+		if err := os.MkdirAll(badMetaDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badMetaDir, "meta.json"), []byte("{invalid"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unrelatedFile := filepath.Join(stateDir, "runs", "README.txt")
+		if err := os.WriteFile(unrelatedFile, []byte("keep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unrelatedDir := filepath.Join(stateDir, "runs", "not-a-run!")
+		if err := os.Mkdir(unrelatedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symlinkPath := filepath.Join(stateDir, "runs", symlinkID)
+		if err := os.Symlink(outsideDir, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		activeRun, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "sleeper", Workdir: workDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mu.Lock()
+		curTime = baseTime.Add(5 * time.Hour)
+		mu.Unlock()
+
+		oldDone, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newDone, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := os.Stat(filepath.Join(stateDir, "runs", oldDone.RunID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("eligible older run %s should be pruned, err=%v", oldDone.RunID, err)
+		}
+		for _, protectedPath := range []string{
+			filepath.Join(stateDir, "runs", newDone.RunID),
+			filepath.Join(stateDir, "runs", activeRun.RunID),
+			filepath.Join(stateDir, "runs", runningID),
+			filepath.Join(stateDir, "runs", unprovenID),
+			filepath.Join(stateDir, "runs", heldHookID),
+			filepath.Join(stateDir, "runs", heldMarkerID),
+			badMetaDir,
+			unrelatedFile,
+			unrelatedDir,
+			symlinkPath,
+			keepFile,
+		} {
+			if _, err := os.Lstat(protectedPath); err != nil {
+				t.Fatalf("protected path %s missing: %v", protectedPath, err)
+			}
+		}
+		mgr.mu.Lock()
+		_, activeStillInMem := mgr.runs[activeRun.RunID]
+		mgr.mu.Unlock()
+		if !activeStillInMem {
+			t.Fatalf("active run %s was evicted from memory", activeRun.RunID)
+		}
+		if _, err := mgr.Stop(activeRun.RunID); err != nil {
+			t.Fatalf("Stop(activeRun) error = %v", err)
+		}
+	})
+
+	t.Run("locks_read_error_skips_disk_pruning_fail_safely", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+		oldFinished := baseTime.Add(time.Minute)
+		oldID := "200000000000000000000001"
+		oldDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: oldID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		// Replace locks/ directory with a regular file so os.ReadDir fails with ENOTDIR even as root.
+		if err := os.WriteFile(filepath.Join(stateDir, "locks"), []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     1,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 1,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now:   func() time.Time { return baseTime.Add(5 * time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		if _, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(oldDir); err != nil {
+			t.Fatalf("old run %s was pruned despite locks/ read error: %v", oldID, err)
+		}
+	})
+
+	t.Run("cross_process_retention_lock_and_missing_parent", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+		oldFinished := baseTime.Add(time.Minute)
+		parentID := "300000000000000000000001"
+		parentDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: parentID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		parentChild := filepath.Join(parentDir, "child")
+		if err := os.Mkdir(parentChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(parentChild, "session.jsonl"), []byte(`{"role":"assistant","content":"hi"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     1,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 1,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now:   func() time.Time { return baseTime.Add(5 * time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		// While another process holds the shared retention read lock, pruning is skipped.
+		releaseRead, err := sandbox.AcquireRetentionReadLock(stateDir)
+		if err != nil {
+			t.Fatalf("AcquireRetentionReadLock err = %v", err)
+		}
+		if _, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}); err != nil {
+			releaseRead()
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(parentDir); err != nil {
+			releaseRead()
+			t.Fatalf("expired parent %s was pruned while retention read lock held: %v", parentID, err)
+		}
+		releaseRead()
+
+		// Once released, the next completed run prunes the expired parent directory.
+		if _, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(parentDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired parent %s should be pruned after read lock release, err=%v", parentID, err)
+		}
+
+		// copyParentSession fails closed with ErrRunNotFound when meta.json is gone.
+		dstDir := t.TempDir()
+		missingID := "300000000000000000000099"
+		missingSession := filepath.Join(stateDir, "runs", missingID, "child", "session.jsonl")
+		missingDst := filepath.Join(dstDir, "missing.jsonl")
+		if err := copyParentSession(stateDir, missingID, missingSession, missingDst); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("copyParentSession(missing parent) err = %v, want ErrRunNotFound", err)
+		}
+		if _, err := os.Lstat(missingDst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("copyParentSession(missing parent) created destination file, err=%v", err)
+		}
+
+		// When parent meta.json exists without session.jsonl (e.g. command backend), succeed without creating dst.
+		noSessID := "300000000000000000000002"
+		noSessDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: noSessID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		noSessDst := filepath.Join(dstDir, "no-sess.jsonl")
+		if err := copyParentSession(stateDir, noSessID, filepath.Join(noSessDir, "child", "session.jsonl"), noSessDst); err != nil {
+			t.Fatalf("copyParentSession(existing parent without session) err = %v, want nil", err)
+		}
+		if _, err := os.Lstat(noSessDst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("copyParentSession(no session) created destination file, err=%v", err)
+		}
+
+		// Existing parent with session.jsonl streams cleanly into dst.
+		withSessID := "300000000000000000000003"
+		withSessContent := []byte(`{"role":"assistant","content":"streamed"}` + "\n")
+		withSessDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: withSessID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		withSessChild := filepath.Join(withSessDir, "child")
+		if err := os.Mkdir(withSessChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		withSessSrc := filepath.Join(withSessChild, "session.jsonl")
+		if err := os.WriteFile(withSessSrc, withSessContent, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		withSessDst := filepath.Join(dstDir, "streamed.jsonl")
+		if err := copyParentSession(stateDir, withSessID, withSessSrc, withSessDst); err != nil {
+			t.Fatalf("copyParentSession(streamed) err = %v", err)
+		}
+		gotBytes, err := os.ReadFile(withSessDst)
+		if err != nil || !bytes.Equal(gotBytes, withSessContent) {
+			t.Fatalf("streamed session = (%q, %v), want %q", gotBytes, err, withSessContent)
+		}
+	})
+
+	t.Run("sync_wait_handoff_survives_eviction_and_disk_prune", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		curTime := baseTime
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     2,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 168,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		// 1. Even after run A finishes, is evicted from mgr.runs, and is pruned from disk
+		// by a newer run B, waitOrStopManaged on the live *managedRun still returns A's snapshot.
+		mrA, snapA, err := mgr.spawnInternal(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-mrA.done
+		snapB, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if err != nil || snapB.State != StateCompleted {
+			t.Fatalf("RunSync(B) = (%+v, %v), want completed", snapB, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "runs", snapA.RunID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("run A should be pruned from disk under MaxRetainedRuns=1, err=%v", err)
+		}
+		if _, err := mgr.Status(snapA.RunID); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("Status(A) err = %v, want ErrRunNotFound", err)
+		}
+		gotA, err := waitOrStopManaged(context.Background(), mrA)
+		if err != nil || gotA.RunID != snapA.RunID || gotA.State != StateCompleted {
+			t.Fatalf("waitOrStopManaged(mrA) = (%+v, %v), want completed %s", gotA, err, snapA.RunID)
+		}
+
+		// 2. Concurrent ContinueSync and RunSync under MaxRetainedRuns=1 both return completed snapshots.
+		type syncRes struct {
+			snap JobSnapshot
+			err  error
+		}
+		resCh := make(chan syncRes, 2)
+		go func() {
+			s, e := mgr.ContinueSync(context.Background(), ContinueRequest{ParentRunID: snapB.RunID})
+			resCh <- syncRes{snap: s, err: e}
+		}()
+		go func() {
+			s, e := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+			resCh <- syncRes{snap: s, err: e}
+		}()
+		for range 2 {
+			r := <-resCh
+			if r.err != nil || r.snap.RunID == "" || r.snap.State != StateCompleted {
+				t.Fatalf("concurrent sync run = (%+v, %v), want non-empty completed snapshot", r.snap, r.err)
+			}
+		}
+	})
+
+	t.Run("evicted_failed_post_exit_preserves_hook_error_on_wait_and_stop", func(t *testing.T) {
+		t.Parallel()
+		hookDir := t.TempDir()
+		failHook := filepath.Join(hookDir, "post-fail.sh")
+		if err := os.WriteFile(failHook, []byte("#!/bin/sh\necho post-exit-boom >&2\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		curTime := baseTime
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     1,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 168,
+				StateDir:          stateDir,
+				Hooks:             config.HooksConfig{PostExit: failHook, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		first, firstErr := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if !errors.Is(firstErr, hooks.ErrHookFailed) || !first.Hooks.TeardownHeld {
+			t.Fatalf("first RunSync = (%+v, %v), want ErrHookFailed + TeardownHeld", first, firstErr)
+		}
+		second, secondErr := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if !errors.Is(secondErr, hooks.ErrHookFailed) || !second.Hooks.TeardownHeld {
+			t.Fatalf("second RunSync = (%+v, %v), want ErrHookFailed + TeardownHeld", second, secondErr)
+		}
+
+		// First run is evicted from memory (keeping RAM bounded) while retained on disk.
+		mgr.mu.Lock()
+		inMem := len(mgr.runs)
+		_, firstInMem := mgr.runs[first.RunID]
+		mgr.mu.Unlock()
+		if inMem != 1 || firstInMem {
+			t.Fatalf("mgr.runs len=%d firstInMem=%t, want len=1 and first evicted", inMem, firstInMem)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "runs", first.RunID, "meta.json")); err != nil {
+			t.Fatalf("held first run meta.json missing from disk: %v", err)
+		}
+
+		wSnap, wErr := mgr.Wait(context.Background(), first.RunID)
+		if !errors.Is(wErr, hooks.ErrHookFailed) || wSnap.State != StateFailed || wSnap.Hooks.PostExit != hooks.StatusFailed || !wSnap.Hooks.TeardownHeld {
+			t.Fatalf("Wait(evicted failed post_exit) = (%+v, %v), want ErrHookFailed + failed + StatusFailed + TeardownHeld", wSnap, wErr)
+		}
+		sSnap, sErr := mgr.Stop(first.RunID)
+		if !errors.Is(sErr, hooks.ErrHookFailed) || sSnap.State != StateFailed || sSnap.Hooks.PostExit != hooks.StatusFailed || !sSnap.Hooks.TeardownHeld {
+			t.Fatalf("Stop(evicted failed post_exit) = (%+v, %v), want ErrHookFailed + failed + StatusFailed + TeardownHeld", sSnap, sErr)
+		}
+	})
+}
+
 func FuzzStreamReducer(f *testing.F) {
 	f.Add([]byte(`{"type":"message_end","message":{"role":"assistant","content":"hi"}}` + "\n"))
 	f.Add([]byte(`{"type":"tool_execution_start","tool":"grep"}` + "\n"))

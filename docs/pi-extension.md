@@ -218,7 +218,8 @@ against session `cwd`.
   with control-character-sanitized compact lines showing active count, role,
   elapsed `Ns`/`NmNs`, and `last_tool`.
 - **`/agents` command:**
-  - `/agents` lists all active and finished runs in the current session.
+  - `/agents` lists active and retained finished runs in the current session
+    (oldest settled non-blocking runs are evicted beyond the session cap).
   - `/agents <run_id>` displays detailed supervisor evidence (`workdir`,
     `state`, `exit_code`, `exit_state`, `sandbox`, `hooks`, `changed_paths`,
     `diff_stat`), untrusted `final_reply`, and a bounded `stderr` tail.

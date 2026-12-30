@@ -33,9 +33,11 @@ const (
 	StateStopped   = "stopped"
 	StateUnproven  = "unproven"
 
-	maxStderrBytes  = 64 << 10
-	maxMetaBytes    = 1 << 20
-	maxSessionBytes = 64 << 20
+	maxStderrBytes          = 64 << 10
+	maxMetaBytes            = 1 << 20
+	maxSessionBytes         = 64 << 20
+	maxHeldMarkerBytes      = 64 << 10
+	maxInMemoryFinishedRuns = 64
 )
 
 var (
@@ -227,6 +229,7 @@ type Manager struct {
 	now        func() time.Time
 
 	mu              sync.Mutex
+	pruneMu         sync.RWMutex
 	runs            map[string]*managedRun
 	pendingSlots    int
 	pendingReserved int
@@ -250,6 +253,12 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	if cfg.GracePeriodMS <= 0 {
 		cfg.GracePeriodMS = config.DefaultGracePeriodMS
+	}
+	if cfg.MaxRetainedRuns <= 0 {
+		cfg.MaxRetainedRuns = config.DefaultMaxRetainedRuns
+	}
+	if cfg.RunRetentionHours <= 0 {
+		cfg.RunRetentionHours = config.DefaultRunRetentionHours
 	}
 	if cfg.Hooks.TimeoutS <= 0 {
 		cfg.Hooks.TimeoutS = config.DefaultHookTimeoutS
@@ -290,40 +299,59 @@ func NewManager(opts Options) (*Manager, error) {
 
 // Spawn admits and starts a new background worker run.
 func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (JobSnapshot, error) {
-	return m.spawnInternal(ctx, req, "", "")
+	_, snap, err := m.spawnInternal(ctx, req, "", "")
+	return snap, err
 }
 
 // RunSync starts a worker run and blocks until it exits or ctx is cancelled.
 func (m *Manager) RunSync(ctx context.Context, req SpawnRequest) (JobSnapshot, error) {
-	snap, err := m.Spawn(ctx, req)
+	mr, snap, err := m.spawnInternal(ctx, req, "", "")
 	if err != nil {
 		return snap, err
 	}
-	waited, waitErr := m.Wait(ctx, snap.RunID)
-	if waitErr != nil {
-		stopped, stopErr := m.Stop(snap.RunID)
-		if stopErr == nil {
-			return stopped, waitErr
-		}
-		return waited, waitErr
+	return waitOrStopManaged(ctx, mr)
+}
+
+func waitOrStopManaged(ctx context.Context, mr *managedRun) (JobSnapshot, error) {
+	select {
+	case <-mr.done:
+		return mr.snapshot(), mr.persistFailure()
+	default:
 	}
-	return waited, nil
+	select {
+	case <-mr.done:
+		return mr.snapshot(), mr.persistFailure()
+	case <-ctx.Done():
+		waitErr := ctx.Err()
+		mr.stopRequested.Store(true)
+		mr.cancel()
+		<-mr.done
+		return mr.snapshot(), waitErr
+	}
 }
 
 // Continue creates a fresh run seeded with a prior proven run's session.jsonl.
 func (m *Manager) Continue(ctx context.Context, req ContinueRequest) (JobSnapshot, error) {
-	if !runIDRE.MatchString(req.ParentRunID) {
-		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, req.ParentRunID)
-	}
-	parent, err := m.Status(req.ParentRunID)
+	_, snap, err := m.continueInternal(ctx, req)
+	return snap, err
+}
+
+// ContinueSync starts a continuation run and blocks until it exits or ctx is cancelled.
+func (m *Manager) ContinueSync(ctx context.Context, req ContinueRequest) (JobSnapshot, error) {
+	mr, snap, err := m.continueInternal(ctx, req)
 	if err != nil {
-		return JobSnapshot{}, err
+		return snap, err
 	}
-	if parent.State == StateRunning {
-		return JobSnapshot{}, fmt.Errorf("%w: run %s is still running", ErrRunNotResumable, parent.RunID)
+	return waitOrStopManaged(ctx, mr)
+}
+
+func (m *Manager) continueInternal(ctx context.Context, req ContinueRequest) (*managedRun, JobSnapshot, error) {
+	if !runIDRE.MatchString(req.ParentRunID) {
+		return nil, JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, req.ParentRunID)
 	}
-	if parent.ExitState != procgroup.ExitProven {
-		return JobSnapshot{}, fmt.Errorf("%w: run %s exit is %s", ErrRunNotResumable, parent.RunID, parent.ExitState)
+	parent, err := m.loadResumableParent(req.ParentRunID)
+	if err != nil {
+		return nil, JobSnapshot{}, err
 	}
 	workdir := req.Workdir
 	if strings.TrimSpace(workdir) == "" {
@@ -342,28 +370,64 @@ func (m *Manager) Continue(ctx context.Context, req ContinueRequest) (JobSnapsho
 	)
 }
 
-func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRunID, parentSession string) (JobSnapshot, error) {
-	if err := ctx.Err(); err != nil {
-		return JobSnapshot{}, err
-	}
-	role, ok := m.cfg.Roles[req.Role]
-	if !ok {
-		return JobSnapshot{}, fmt.Errorf("unknown role %q", req.Role)
-	}
-	workdir, err := validateWorkdir(req.Workdir)
+func (m *Manager) loadResumableParent(parentRunID string) (JobSnapshot, error) {
+	m.pruneMu.RLock()
+	defer m.pruneMu.RUnlock()
+
+	releaseLock, err := sandbox.AcquireRetentionReadLock(m.stateDir)
 	if err != nil {
 		return JobSnapshot{}, err
 	}
+	defer releaseLock()
+
+	parent, err := m.Status(parentRunID)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	if parent.State == StateRunning {
+		return JobSnapshot{}, fmt.Errorf("%w: run %s is still running", ErrRunNotResumable, parent.RunID)
+	}
+	if parent.ExitState != procgroup.ExitProven {
+		return JobSnapshot{}, fmt.Errorf("%w: run %s exit is %s", ErrRunNotResumable, parent.RunID, parent.ExitState)
+	}
+	return parent, nil
+}
+
+func (m *Manager) copyResumableParentSession(parentRunID, parentSession, dst string) error {
+	m.pruneMu.RLock()
+	defer m.pruneMu.RUnlock()
+
+	releaseLock, err := sandbox.AcquireRetentionReadLock(m.stateDir)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
+
+	return copyParentSession(m.stateDir, parentRunID, parentSession, dst)
+}
+
+func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRunID, parentSession string) (*managedRun, JobSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, JobSnapshot{}, err
+	}
+	role, ok := m.cfg.Roles[req.Role]
+	if !ok {
+		return nil, JobSnapshot{}, fmt.Errorf("unknown role %q", req.Role)
+	}
+	workdir, err := validateWorkdir(req.Workdir)
+	if err != nil {
+		return nil, JobSnapshot{}, err
+	}
 	if (role.Backend == "pi" || role.Backend == "scout") && strings.TrimSpace(req.Prompt) == "" {
-		return JobSnapshot{}, fmt.Errorf("prompt is required for %s backend", role.Backend)
+		return nil, JobSnapshot{}, fmt.Errorf("prompt is required for %s backend", role.Backend)
 	}
 	if role.Backend == "scout" && !role.Readonly {
-		return JobSnapshot{}, errors.New("scout backend must be readonly")
+		return nil, JobSnapshot{}, errors.New("scout backend must be readonly")
 	}
 
 	availMB, err := m.reserveSlotAndMemory(ctx, role.MaxHeapMB, req.WaitMemory)
 	if err != nil {
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 	pendingTransferred := false
 	defer func() {
@@ -374,7 +438,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 
 	lockHandle, err := m.locker.Acquire(m.stateDir, workdir, role.Readonly)
 	if err != nil {
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 	lockTransferred := false
 	defer func() {
@@ -385,17 +449,17 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 
 	runID, err := newRunID()
 	if err != nil {
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 	runDir := filepath.Join(m.stateDir, "runs", runID)
 	if err := sandbox.EnsurePrivateDir(m.stateDir); err != nil {
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 	if err := sandbox.EnsurePrivateDir(filepath.Join(m.stateDir, "runs")); err != nil {
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 	if err := os.Mkdir(runDir, 0o700); err != nil {
-		return JobSnapshot{}, fmt.Errorf("create run directory: %w", err)
+		return nil, JobSnapshot{}, fmt.Errorf("create run directory: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -405,17 +469,17 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	}()
 	tmpDir := filepath.Join(runDir, "tmp")
 	if err := os.Mkdir(tmpDir, 0o700); err != nil {
-		return JobSnapshot{}, fmt.Errorf("create run tmp directory: %w", err)
+		return nil, JobSnapshot{}, fmt.Errorf("create run tmp directory: %w", err)
 	}
 	childDir := filepath.Join(runDir, "child")
 	if err := os.Mkdir(childDir, 0o700); err != nil {
-		return JobSnapshot{}, fmt.Errorf("create run child directory: %w", err)
+		return nil, JobSnapshot{}, fmt.Errorf("create run child directory: %w", err)
 	}
 
 	sessionPath := filepath.Join(childDir, "session.jsonl")
-	if parentSession != "" {
-		if err := copySessionFile(parentSession, sessionPath); err != nil {
-			return JobSnapshot{}, err
+	if parentRunID != "" {
+		if err := m.copyResumableParentSession(parentRunID, parentSession, sessionPath); err != nil {
+			return nil, JobSnapshot{}, err
 		}
 	}
 
@@ -425,7 +489,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	}
 	stageDir, stageCleanup, err := sandbox.StageRoleConfigWithModels(runDir, req.Role, role, piModelsPath)
 	if err != nil {
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 	stageTransferred := false
 	defer func() {
@@ -438,12 +502,12 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	stderrPath := filepath.Join(runDir, "stderr.log")
 	outFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
-		return JobSnapshot{}, fmt.Errorf("create output log: %w", err)
+		return nil, JobSnapshot{}, fmt.Errorf("create output log: %w", err)
 	}
 	errFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		_ = outFile.Close()
-		return JobSnapshot{}, fmt.Errorf("create stderr log: %w", err)
+		return nil, JobSnapshot{}, fmt.Errorf("create stderr log: %w", err)
 	}
 
 	var (
@@ -458,7 +522,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		if perr != nil {
 			_ = outFile.Close()
 			_ = errFile.Close()
-			return JobSnapshot{}, perr
+			return nil, JobSnapshot{}, perr
 		}
 		effectiveAllowNet := m.cfg.Sandbox.AllowNetwork
 		if role.AllowNetwork != nil {
@@ -467,13 +531,13 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		if (role.AllowNetwork != nil && !*role.AllowNetwork) || (m.cfg.Sandbox.Enabled && !effectiveAllowNet) {
 			_ = outFile.Close()
 			_ = errFile.Close()
-			return JobSnapshot{}, fmt.Errorf("scout backend requires network access (allow_network=false for role %q)", req.Role)
+			return nil, JobSnapshot{}, fmt.Errorf("scout backend requires network access (allow_network=false for role %q)", req.Role)
 		}
 		apiKey, kerr := m.resolveScoutAPIKey(role.APIKeyEnv)
 		if kerr != nil {
 			_ = outFile.Close()
 			_ = errFile.Close()
-			return JobSnapshot{}, kerr
+			return nil, JobSnapshot{}, kerr
 		}
 		spec = LaunchSpec{
 			RunID:       runID,
@@ -536,7 +600,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 			if perr != nil {
 				_ = outFile.Close()
 				_ = errFile.Close()
-				return JobSnapshot{}, perr
+				return nil, JobSnapshot{}, perr
 			}
 			spec.Argv = plan.Argv
 			spec.Env = plan.Env
@@ -565,7 +629,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 				}
 				_ = outFile.Close()
 				_ = errFile.Close()
-				return JobSnapshot{}, fmt.Errorf("wrap command: %w", err)
+				return nil, JobSnapshot{}, fmt.Errorf("wrap command: %w", err)
 			}
 		}
 		if len(spec.Argv) == 0 || strings.TrimSpace(spec.Argv[0]) == "" {
@@ -574,7 +638,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 			}
 			_ = outFile.Close()
 			_ = errFile.Close()
-			return JobSnapshot{}, errors.New("wrapped command argv is empty")
+			return nil, JobSnapshot{}, errors.New("wrapped command argv is empty")
 		}
 	}
 
@@ -592,7 +656,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		}
 		_ = outFile.Close()
 		_ = errFile.Close()
-		return JobSnapshot{}, preStartErr
+		return nil, JobSnapshot{}, preStartErr
 	}
 
 	baseline := ObserveWorkspace(ctx, spec.Workdir)
@@ -633,7 +697,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		}
 		_ = outFile.Close()
 		_ = errFile.Close()
-		return JobSnapshot{}, err
+		return nil, JobSnapshot{}, err
 	}
 
 	runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(role.TimeoutS)*time.Second)
@@ -661,7 +725,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	}
 	grace := time.Duration(m.cfg.GracePeriodMS) * time.Millisecond
 	go m.execute(runCtx, mr, spec, scoutReq, baseline, outFile, errFile, stderrWriter, lockHandle, stageCleanup, cleanup, grace)
-	return mr.snapshot(), nil
+	return mr, mr.snapshot(), nil
 }
 
 func (m *Manager) resolveScoutAPIKey(envName string) (string, error) {
@@ -824,6 +888,12 @@ func (m *Manager) execute(
 		}
 		mr.active = false
 		mr.mu.Unlock()
+		if metaErr == nil {
+			m.mu.Lock()
+			m.pruneInMemoryRunsLocked()
+			m.mu.Unlock()
+			m.pruneDiskRuns()
+		}
 	}()
 
 	if scoutReq != nil {
@@ -870,6 +940,222 @@ func wrapTimeoutError(timeoutS int, err error) error {
 	default:
 		return fmt.Errorf("worker timed out after %ds: %w", timeoutS, err)
 	}
+}
+
+func (m *Manager) pruneInMemoryRunsLocked() {
+	limit := min(m.cfg.MaxRetainedRuns, maxInMemoryFinishedRuns)
+	if limit <= 0 {
+		return
+	}
+	type candidate struct {
+		id string
+		at time.Time
+	}
+	finished := make([]candidate, 0, len(m.runs))
+	for id, mr := range m.runs {
+		mr.mu.Lock()
+		active := mr.active
+		at := runSortTime(mr.snap)
+		mr.mu.Unlock()
+		if active {
+			continue
+		}
+		finished = append(finished, candidate{id: id, at: at})
+	}
+	if len(finished) <= limit {
+		return
+	}
+	slices.SortFunc(finished, func(a, b candidate) int {
+		if cmp := a.at.Compare(b.at); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	for i := range len(finished) - limit {
+		delete(m.runs, finished[i].id)
+	}
+}
+
+func (m *Manager) pruneDiskRuns() {
+	m.pruneMu.Lock()
+	defer m.pruneMu.Unlock()
+
+	stateExists, err := sandbox.CheckExistingPrivateDir(m.stateDir)
+	if err != nil || !stateExists {
+		return
+	}
+	releaseLock, acquired, err := sandbox.TryAcquireRetentionWriteLock(m.stateDir)
+	if err != nil || !acquired {
+		return
+	}
+	defer releaseLock()
+
+	protected, err := readHeldRunIDs(m.stateDir)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	for id, mr := range m.runs {
+		mr.mu.Lock()
+		active := mr.active
+		mr.mu.Unlock()
+		if active {
+			protected[id] = true
+		}
+	}
+	m.mu.Unlock()
+
+	runsDir := filepath.Join(m.stateDir, "runs")
+	runsExists, err := sandbox.CheckExistingPrivateDir(runsDir)
+	if err != nil || !runsExists {
+		return
+	}
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		return
+	}
+
+	type diskCandidate struct {
+		id   string
+		path string
+		at   time.Time
+	}
+	candidates := make([]diskCandidate, 0, len(entries))
+	for _, entry := range entries {
+		id := entry.Name()
+		if !runIDRE.MatchString(id) || protected[id] {
+			continue
+		}
+		runPath := filepath.Join(runsDir, id)
+		info, lerr := os.Lstat(runPath)
+		if lerr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		snap, loadErr := m.loadMeta(id)
+		if loadErr != nil {
+			continue
+		}
+		if snap.State == StateRunning || snap.ExitState != procgroup.ExitProven || snap.Hooks.TeardownHeld {
+			continue
+		}
+		candidates = append(candidates, diskCandidate{
+			id:   id,
+			path: runPath,
+			at:   runSortTime(snap),
+		})
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	slices.SortFunc(candidates, func(a, b diskCandidate) int {
+		if cmp := a.at.Compare(b.at); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.id, b.id)
+	})
+
+	cutoff := m.now().UTC().Add(-time.Duration(m.cfg.RunRetentionHours) * time.Hour)
+	remaining := len(candidates)
+	for _, cand := range candidates {
+		expired := cand.at.Before(cutoff)
+		excess := remaining > m.cfg.MaxRetainedRuns
+		if !expired && !excess {
+			break
+		}
+		if info, lerr := os.Lstat(cand.path); lerr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.RemoveAll(cand.path); err == nil {
+			remaining--
+			m.mu.Lock()
+			if mr, ok := m.runs[cand.id]; ok {
+				mr.mu.Lock()
+				active := mr.active
+				mr.mu.Unlock()
+				if !active {
+					delete(m.runs, cand.id)
+				}
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func readHeldRunIDs(stateDir string) (map[string]bool, error) {
+	locksDir := filepath.Join(stateDir, "locks")
+	locksExists, err := sandbox.CheckExistingPrivateDir(locksDir)
+	if err != nil {
+		return nil, err
+	}
+	if !locksExists {
+		return map[string]bool{}, nil
+	}
+	entries, err := os.ReadDir(locksDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]bool{}, nil
+		}
+		return nil, err
+	}
+	protected := make(map[string]bool)
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".held.json") {
+			continue
+		}
+		markerPath := filepath.Join(locksDir, entry.Name())
+		info, lerr := os.Lstat(markerPath)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, lerr
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxHeldMarkerBytes {
+			continue
+		}
+		raw, rerr := readRegularBounded(markerPath, maxHeldMarkerBytes)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, rerr
+		}
+		var marker struct {
+			RunID string `json:"run_id"`
+		}
+		if jsonv2.Unmarshal(raw, &marker) == nil && runIDRE.MatchString(marker.RunID) {
+			protected[marker.RunID] = true
+		}
+	}
+	return protected, nil
+}
+
+func readRegularBounded(path string, maxBytes int64) (data []byte, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func runSortTime(snap JobSnapshot) time.Time {
+	if snap.FinishedAt != nil {
+		return snap.FinishedAt.UTC()
+	}
+	return snap.StartedAt.UTC()
 }
 
 func (m *Manager) reserveSlotAndMemory(ctx context.Context, reserveMB int, wait bool) (int, error) {
@@ -1019,6 +1305,23 @@ func (m *Manager) List() ([]JobSnapshot, error) {
 	return out, nil
 }
 
+func (m *Manager) loadSettledMeta(runID string) (JobSnapshot, error) {
+	snap, err := m.loadMeta(runID)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	if snap.State == StateRunning {
+		return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
+	}
+	if snap.Hooks.PostExit == hooks.StatusFailed {
+		if snap.Error != "" {
+			return snap, fmt.Errorf("%w: %s", hooks.ErrHookFailed, snap.Error)
+		}
+		return snap, hooks.ErrHookFailed
+	}
+	return snap, nil
+}
+
 // Wait blocks until runID finishes or ctx is cancelled.
 func (m *Manager) Wait(ctx context.Context, runID string) (JobSnapshot, error) {
 	if !runIDRE.MatchString(runID) {
@@ -1028,14 +1331,7 @@ func (m *Manager) Wait(ctx context.Context, runID string) (JobSnapshot, error) {
 	mr, ok := m.runs[runID]
 	m.mu.Unlock()
 	if !ok {
-		snap, err := m.loadMeta(runID)
-		if err != nil {
-			return JobSnapshot{}, err
-		}
-		if snap.State == StateRunning {
-			return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
-		}
-		return snap, nil
+		return m.loadSettledMeta(runID)
 	}
 	select {
 	case <-mr.done:
@@ -1054,14 +1350,7 @@ func (m *Manager) Stop(runID string) (JobSnapshot, error) {
 	mr, ok := m.runs[runID]
 	m.mu.Unlock()
 	if !ok {
-		snap, err := m.loadMeta(runID)
-		if err != nil {
-			return JobSnapshot{}, err
-		}
-		if snap.State == StateRunning {
-			return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
-		}
-		return snap, nil
+		return m.loadSettledMeta(runID)
 	}
 	mr.stopRequested.Store(true)
 	mr.cancel()
@@ -1247,10 +1536,26 @@ func writeMetaAtomic(path string, snap JobSnapshot) (err error) {
 	return nil
 }
 
-func copySessionFile(src, dst string) (err error) {
+func copyParentSession(stateDir, parentRunID, src, dst string) (err error) {
+	metaPath := filepath.Join(stateDir, "runs", parentRunID, "meta.json")
+	if _, merr := os.Lstat(metaPath); merr != nil {
+		if errors.Is(merr, os.ErrNotExist) {
+			return fmt.Errorf("%w: run %s was removed before session copy", ErrRunNotFound, parentRunID)
+		}
+		return fmt.Errorf("lstat parent metadata: %w", merr)
+	}
+	if src == "" {
+		return nil
+	}
 	info, err := os.Stat(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if _, merr := os.Lstat(metaPath); merr != nil {
+				if errors.Is(merr, os.ErrNotExist) {
+					return fmt.Errorf("%w: run %s was removed before session copy", ErrRunNotFound, parentRunID)
+				}
+				return fmt.Errorf("lstat parent metadata: %w", merr)
+			}
 			return nil
 		}
 		return fmt.Errorf("stat parent session: %w", err)
@@ -1282,8 +1587,12 @@ func copySessionFile(src, dst string) (err error) {
 		}
 	}()
 
-	if _, err := io.Copy(out, io.LimitReader(in, maxSessionBytes+1)); err != nil {
+	n, err := io.Copy(out, io.LimitReader(in, maxSessionBytes+1))
+	if err != nil {
 		return fmt.Errorf("copy session: %w", err)
+	}
+	if n > maxSessionBytes {
+		return fmt.Errorf("parent session exceeds %d bytes", maxSessionBytes)
 	}
 	return nil
 }

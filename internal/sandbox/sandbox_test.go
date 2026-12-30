@@ -1080,3 +1080,89 @@ func TestPlannerWorkdirSafetyAllowedRootsAndNestedROBinds(t *testing.T) {
 		t.Fatalf("ancestor read_only_bind for writer: got err=%v, want ErrInvalidWorkdir", err)
 	}
 }
+
+func TestRetentionLocks(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+
+	// Missing stateDir returns a no-op release without creating it.
+	missingState := filepath.Join(base, "missing-state")
+	relMissing, err := AcquireRetentionReadLock(missingState)
+	if err != nil {
+		t.Fatalf("AcquireRetentionReadLock(missing) err = %v", err)
+	}
+	relMissing()
+	if _, err := os.Lstat(missingState); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("AcquireRetentionReadLock created missing stateDir, err=%v", err)
+	}
+
+	// Shared read lock blocks exclusive write lock; releasing write lock unblocks read lock.
+	stateDir := filepath.Join(base, "state")
+	if err := EnsurePrivateDir(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	relRead, err := AcquireRetentionReadLock(stateDir)
+	if err != nil {
+		t.Fatalf("AcquireRetentionReadLock err = %v", err)
+	}
+	if relWrite, acquired, werr := TryAcquireRetentionWriteLock(stateDir); werr != nil || acquired || relWrite != nil {
+		t.Fatalf("TryAcquireRetentionWriteLock while read-locked = (acquired=%t, err=%v), want (false, nil)", acquired, werr)
+	}
+	relRead()
+
+	relWrite, acquired, err := TryAcquireRetentionWriteLock(stateDir)
+	if err != nil || !acquired || relWrite == nil {
+		t.Fatalf("TryAcquireRetentionWriteLock after read unlock = (acquired=%t, err=%v), want (true, nil)", acquired, err)
+	}
+	if relWrite2, acquired2, werr := TryAcquireRetentionWriteLock(stateDir); werr != nil || acquired2 || relWrite2 != nil {
+		t.Fatalf("second TryAcquireRetentionWriteLock while write-locked = (acquired=%t, err=%v), want (false, nil)", acquired2, werr)
+	}
+	relWrite()
+
+	relRead2, err := AcquireRetentionReadLock(stateDir)
+	if err != nil {
+		t.Fatalf("AcquireRetentionReadLock after write unlock err = %v", err)
+	}
+	relRead2()
+
+	// Unsafe 0755 locks dir fails closed on both helpers.
+	openState := filepath.Join(base, "open-state")
+	if err := EnsurePrivateDir(openState); err != nil {
+		t.Fatal(err)
+	}
+	openLocks := filepath.Join(openState, "locks")
+	if err := os.Mkdir(openLocks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openLocks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireRetentionReadLock(openState); err == nil {
+		t.Fatal("AcquireRetentionReadLock with 0755 locks/ succeeded, want error")
+	}
+	if _, _, err := TryAcquireRetentionWriteLock(openState); err == nil {
+		t.Fatal("TryAcquireRetentionWriteLock with 0755 locks/ succeeded, want error")
+	}
+
+	// Symlinked retention.lock fails closed on both helpers.
+	symState := filepath.Join(base, "sym-state")
+	if err := EnsurePrivateDir(symState); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(filepath.Join(symState, "locks")); err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(base, "decoy")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(symState, "locks", "retention.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireRetentionReadLock(symState); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("AcquireRetentionReadLock with symlink retention.lock err = %v, want symlink error", err)
+	}
+	if _, _, err := TryAcquireRetentionWriteLock(symState); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("TryAcquireRetentionWriteLock with symlink retention.lock err = %v, want symlink error", err)
+	}
+}
