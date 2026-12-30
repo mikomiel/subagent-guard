@@ -1146,6 +1146,7 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 	}
 
 	var capturedArgv []string
+	var capturedEnv []string
 	var stageDirSeen string
 	cfg := config.Config{
 		MaxConcurrent:   2,
@@ -1154,7 +1155,12 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 		GracePeriodMS:   500,
 		StateDir:        t.TempDir(),
 		CgroupMemoryMax: true,
-		Sandbox:         config.SandboxConfig{Enabled: true, Fallback: "fail", AllowNetwork: false},
+		Sandbox: config.SandboxConfig{
+			Enabled:      true,
+			Fallback:     "fail",
+			AllowNetwork: false,
+			EnvAllowlist: []string{"TEST_CGROUP_ALLOW"},
+		},
 		Roles: map[string]config.RoleConfig{
 			"writer": {Backend: "command", Command: []string{"/bin/true"}, Readonly: false, MaxHeapMB: 256, TimeoutS: 10},
 		},
@@ -1163,8 +1169,13 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 		Config:         cfg,
 		Guard:          &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
 		SandboxPlanner: fakePlanner,
+		BaseEnv: map[string]string{
+			"TEST_CGROUP_ALLOW": "cgroup-allow-val",
+			"TEST_CGROUP_DROP":  "cgroup-drop-val",
+		},
 		WrapCommand: func(_ context.Context, spec LaunchSpec) (LaunchSpec, func() error, error) {
 			capturedArgv = slices.Clone(spec.Argv)
+			capturedEnv = slices.Clone(spec.Env)
 			stageDirSeen = filepath.Join(spec.RunDir, "stage")
 			// Replace outer argv so unit test never runs real bwrap or systemd-run.
 			spec.Argv = []string{"/bin/sh", "-c", "true"}
@@ -1180,8 +1191,25 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 	if err != nil || snap.State != StateCompleted {
 		t.Fatalf("RunSync error=%v snap=%+v", err, snap)
 	}
-	if len(capturedArgv) == 0 || capturedArgv[0] != "systemd-run" || !slices.Contains(capturedArgv, "/usr/bin/bwrap") {
-		t.Fatalf("expected systemd-run wrapping /usr/bin/bwrap, got %v", capturedArgv)
+	if len(capturedArgv) == 0 || capturedArgv[0] != "systemd-run" || !slices.Contains(capturedArgv, "--scope") || !slices.Contains(capturedArgv, "/usr/bin/bwrap") {
+		t.Fatalf("expected systemd-run --scope wrapping /usr/bin/bwrap, got %v", capturedArgv)
+	}
+	for _, forbidden := range []string{"--clearenv", "TEST_CGROUP_ALLOW", "cgroup-allow-val"} {
+		if slices.Contains(capturedArgv, forbidden) {
+			t.Fatalf("unexpected %q in cgroup+bwrap argv: %v", forbidden, capturedArgv)
+		}
+	}
+	for _, wantEnv := range []string{
+		"TEST_CGROUP_ALLOW=cgroup-allow-val",
+		"HOME=" + sandbox.ContainerHome,
+		"TMPDIR=/tmp",
+	} {
+		if !slices.Contains(capturedEnv, wantEnv) {
+			t.Fatalf("missing %q in cgroup+bwrap env: %v", wantEnv, capturedEnv)
+		}
+	}
+	if slices.Contains(capturedEnv, "TEST_CGROUP_DROP=cgroup-drop-val") {
+		t.Fatalf("unlisted env leaked into cgroup+bwrap env: %v", capturedEnv)
 	}
 	if !snap.Sandbox.Enabled || snap.Sandbox.Confinement != "bwrap" || snap.Sandbox.AllowNetwork {
 		t.Fatalf("unexpected Sandbox diag: %+v", snap.Sandbox)
