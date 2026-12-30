@@ -29,6 +29,19 @@ async function waitFor(predicate, timeoutMs = 4000, stepMs = 15) {
   throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
+async function waitForRunState(
+  h,
+  runId,
+  expectedState = "completed",
+  ctx = undefined,
+  timeoutMs = 3000,
+) {
+  await waitFor(async () => {
+    const st = await h.callTool("agent_status", { run_id: runId }, ctx);
+    return st.details?.supervisor_evidence?.state === expectedState;
+  }, timeoutMs);
+}
+
 function createMockBinary(dir) {
   const scriptPath = path.join(dir, "mock-subagent-guard.mjs");
   const source = `#!/usr/bin/env node
@@ -691,25 +704,27 @@ test("holds wakeups during compaction and flushes on session_compact and session
   await h.emit("session_start");
   await h.callTool("subagent_enable", {});
 
-  await h.callTool("agent_spawn", {
+  const r1 = await h.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:80] compact-ok",
   });
   await h.emit("session_before_compact");
-  await sleep(200);
+  await waitForRunState(h, r1.details.run_id);
+  await sleep(60);
   assert.equal(h.sentMessages.length, 0, "wakeup must remain held during compaction");
 
   await h.emit("session_compact");
   assert.equal(h.sentMessages.length, 1, "held wakeup must flush on session_compact");
 
-  await h.callTool("agent_spawn", {
+  const r2 = await h.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:80] compact-failed",
   });
   await h.emit("session_before_compact");
-  await sleep(200);
+  await waitForRunState(h, r2.details.run_id);
+  await sleep(60);
   assert.equal(h.sentMessages.length, 1, "second wakeup must remain held during compaction");
 
   await h.emit("session_compact_failed");
@@ -731,33 +746,39 @@ test("retires abandoned /tree branch wakeups while flushing same-branch wakeups"
   await h.callTool("subagent_enable", {});
 
   // Case 1: session_tree stays on same branch -> flushes held wakeup.
-  await h.callTool("agent_spawn", {
+  const stayRun = await h.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:70] stay-on-branch",
   });
   await h.emit("session_before_tree");
-  await sleep(160);
+  await waitForRunState(h, stayRun.details.run_id);
+  await sleep(60);
   assert.equal(h.sentMessages.length, 0);
   await h.emit("session_tree");
   assert.equal(h.sentMessages.length, 1);
 
   // Case 2: pending wakeup + late active run abandoned when /tree moves to leaf-b.
-  await h.callTool("agent_spawn", {
+  const pendingAbandoned = await h.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:60] pending-abandoned",
   });
-  await h.callTool("agent_spawn", {
+  const lateAbandoned = await h.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:220] late-abandoned",
   });
   await h.emit("session_before_tree");
-  await sleep(130);
+  await waitForRunState(h, pendingAbandoned.details.run_id);
   h.setLeaf("leaf-b", [{ id: "leaf-b", type: "message" }]);
   await h.emit("session_tree");
-  await sleep(220);
+  // leaf-b is intentionally disabled, so poll via /agents rather than agent_status.
+  await waitFor(async () => {
+    const detail = await h.runCommand("agents", lateAbandoned.details.run_id);
+    return /^state: completed\b/m.test(detail);
+  }, 3000);
+  await sleep(80);
 
   assert.equal(h.sentMessages.length, 1, "abandoned branch wakeups must never wake unrelated branch");
 
@@ -1404,13 +1425,14 @@ test("deterministically recovers held completions after cancelled /tree or switc
   await h1.emit("session_start", {}, makeIdleCtx());
   await h1.callTool("subagent_enable", {}, makeIdleCtx());
 
-  await h1.callTool(
+  const idleRun = await h1.callTool(
     "agent_spawn",
     { role: "scout", workdir: fx.workdirA, prompt: "[DELAY:50] cancelled-tree-idle" },
     makeIdleCtx(),
   );
   await h1.emit("session_before_tree", {}, makeIdleCtx());
-  await sleep(160);
+  await waitForRunState(h1, idleRun.details.run_id, "completed", makeIdleCtx());
+  await sleep(70);
   assert.equal(h1.sentMessages.length, 0, "must stay held while dialog is active (isIdle=false)");
 
   // User presses Escape: session returns to idle without emitting session_tree.
@@ -1430,13 +1452,14 @@ test("deterministically recovers held completions after cancelled /tree or switc
   await h2.emit("session_start");
   await h2.callTool("subagent_enable", {});
 
-  await h2.callTool("agent_spawn", {
+  const inputRun = await h2.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:50] recover-on-input",
   });
   await h2.emit("session_before_switch");
-  await sleep(140);
+  await waitForRunState(h2, inputRun.details.run_id);
+  await sleep(50);
   assert.equal(h2.sentMessages.length, 0);
 
   await h2.emit("input", { source: "extension" });
@@ -1445,13 +1468,14 @@ test("deterministically recovers held completions after cancelled /tree or switc
   await h2.emit("input", { source: "interactive" });
   assert.equal(h2.sentMessages.length, 1, "interactive input must release cancelled preflight");
 
-  await h2.callTool("agent_spawn", {
+  const agentStartRun = await h2.callTool("agent_spawn", {
     role: "scout",
     workdir: fx.workdirA,
     prompt: "[DELAY:50] recover-on-agent-start",
   });
   await h2.emit("session_before_fork");
-  await sleep(140);
+  await waitForRunState(h2, agentStartRun.details.run_id);
+  await sleep(50);
   assert.equal(h2.sentMessages.length, 1);
 
   await h2.emit("agent_start");

@@ -1,5 +1,8 @@
 # subagent-guard
 
+[![CI](https://github.com/mikomiel/subagent-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/mikomiel/subagent-guard/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/mikomiel/subagent-guard)](LICENSE)
+
 `subagent-guard` is a low-RAM Go worker supervisor for coding-agent background delegation. It is designed to supervise background worker processes with:
 
 - `/proc/meminfo` `MemAvailable` admission guards and explicit heap caps for Node workers.
@@ -32,6 +35,14 @@ gh attestation verify subagent-guard_<version>_<os>_<arch>.tar.gz --repo mikomie
 gh attestation verify subagent-guard-pi-<version>.tgz --repo mikomiel/subagent-guard
 ```
 
+### Container image
+
+A hardened non-root image is published for Linux `amd64` and `arm64` at
+`ghcr.io/mikomiel/subagent-guard` with immutable version tags and build
+provenance attestations, and the MCP registry entry lives in `server.json`. See
+[Container image](docs/container.md) for stdio invocation, mounts, verification,
+and limitations for `command` and `pi` roles.
+
 ## Quickstart
 
 Check the installed binary version (single-line JSON on `stdout`):
@@ -40,25 +51,30 @@ Check the installed binary version (single-line JSON on `stdout`):
 subagent-guard --version
 ```
 
-Example output:
-
-```json
-{"name":"subagent-guard","version":"0.1.0"}
-```
-
-Print CLI usage:
+Then run the [quickstart](docs/quickstart.md) to check a configuration and
+complete one worker run end to end, or run the repository demo:
 
 ```sh
-subagent-guard --help
+SUBAGENT_GUARD_BIN=/path/to/subagent-guard examples/demo/run.sh
 ```
+
+Print CLI usage with `subagent-guard --help`.
 
 ## Documentation and policies
 
+- [Preflight and diagnostics](docs/preflight.md) — offline `check`, live `doctor`, and `status --all` diagnostics.
+- [Configuration reference](docs/configuration.md) — every config field, default, and validation rule.
+- [CLI reference](docs/cli.md) — subcommands, JSON output, and exit codes.
+- [Troubleshooting](docs/troubleshooting.md) — Bubblewrap, memory, lock, hook, and MCP failures.
+- [Container image](docs/container.md) — hardened image, attestation verification, and MCP registry entry.
 - [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
 - [Pure-Go scout backend](docs/scout.md) — optional `backend: "scout"` read-only Go runner, `os.Root` confinement, HTTP hardening, and benchmark.
 - [MCP server](docs/mcp.md) — `subagent-guard mcp` stdio server, tool contracts, `unlock` CLI, and MCP Tasks evaluation.
 - [Pi integration](integrations/pi/README.md) — zero-dependency Pi extension and skill package.
 - [Contributing](CONTRIBUTING.md) — local checks, review policy, fork-PR CI workflow, and release flow.
 - [Security](SECURITY.md) — supported versions, private vulnerability reporting, and trust boundaries.
+- [Agent-assisted setup](docs/agent-setup.md) — pinned prompts that guide a coding agent through installation, configuration, preflight, and a first run.
+- [When to use subagent-guard](docs/comparison.md) — good fit, non-goals, and comparison with simpler delegation options.
+- [Benchmarks](docs/benchmarks.md) — how to run the scout benchmark and measure live memory without fabricated numbers.
 - [Code of conduct](CODE_OF_CONDUCT.md) — participation standards.
 - [License](LICENSE) — Apache-2.0.
