@@ -3,7 +3,9 @@
 Paste one of these prompts into a coding agent that can read the repository and
 run local commands. The prompts are written for a pinned release tag so the
 agent reads documentation and examples that match a version. Replace the tag
-with the release you want (for example `v0.3.1`) and the paths with your own.
+with a release that contains this guide and the documents it references, or use
+a local clone at the matching commit; older tags predate some referenced
+documents. Replace the paths with your own.
 
 Each prompt tells the agent to ask before using `sudo` or changing global
 configuration, never to ask you to paste credentials into chat, and never to
@@ -34,8 +36,9 @@ Then:
   wait for me to run it.
 - Create the configuration with a read-only scout role, `allow_network` set
   only as required for my endpoint, `api_key_env` set to my variable name, and
-  `allowed_workdir_roots` limited to my workspace parent. Use no real
-  credentials and do not print environment values.
+  `allowed_workdir_roots` set to the selected workspace directory itself (not
+  its parent). Ask me before allowing any broader or additional root. Use no
+  real credentials and do not print environment values.
 - Run `subagent-guard check --config <path>` and
   `subagent-guard doctor --config <path>` with the same environment my client
   uses, and explain any failed check without weakening fail-closed defaults.
@@ -71,13 +74,16 @@ Then:
   docs/troubleshooting.md. Do not disable sandboxing or change system settings
   without asking me first.
 - Write the config with `sandbox.enabled: true`, `fallback: "fail"`,
-  `allow_network` only if the role needs it, `allowed_workdir_roots` limited to
-  my workspace parent, and an explicit `max_heap_mb` and `timeout_s`.
+  `allow_network` only if the role needs it, `allowed_workdir_roots` set to the
+  selected workspace directory itself (not its parent), and an explicit
+  `max_heap_mb` and `timeout_s`. Ask me before allowing any broader or
+  additional root.
 - Run `subagent-guard check --config <path>` and
   `subagent-guard doctor --config <path>`. Explain failures such as missing
   Bubblewrap, restricted user namespaces, or rejected workdirs.
 - If I ask for a hook, create or review a small executable that reads the
   documented JSON event on stdin, fails closed, and never logs secrets.
+- Never ask me to paste credentials into chat.
 - Show the first run command and explain how to read `supervisor_evidence`
   (exit_state, changed_paths, hooks) rather than trusting worker prose.
 - Ask me before using sudo or editing global configuration, and never disable
