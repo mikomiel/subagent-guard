@@ -1786,6 +1786,193 @@ func TestManagerScoutBackendLifecycleAndPolicies(t *testing.T) {
 	}
 }
 
+func TestManagerScoutStopMidToolLoopAndContinue(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	stateDir := t.TempDir()
+	chunk := bytes.Repeat([]byte("line of searchable example text\n"), 2048)
+	for i := range 32 {
+		name := fmt.Sprintf("haystack-%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(workDir, name), chunk, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type oaToolCall struct {
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	calls := make([]oaToolCall, 0, 200)
+	for i := range 200 {
+		var tc oaToolCall
+		tc.ID = fmt.Sprintf("tc-%03d", i)
+		tc.Type = "function"
+		tc.Function.Name = "grep"
+		tc.Function.Arguments = `{"pattern":"never-match-needle-xyz"}`
+		calls = append(calls, tc)
+	}
+	firstResp, err := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]any{"role": "assistant", "content": "", "tool_calls": calls}},
+		},
+		"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	serverReqs := 0
+	var continuedSawAllAnswers bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role       string `json:"role"`
+				ToolCallID string `json:"tool_call_id"`
+				ToolCalls  []struct {
+					ID string `json:"id"`
+				} `json:"tool_calls"`
+			} `json:"messages"`
+		}
+		if err := json.UnmarshalRead(r.Body, &body); err != nil {
+			http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Strict OpenAI tool_call/tool pairing validation.
+		pending := make(map[string]bool)
+		for _, m := range body.Messages {
+			if m.Role == "tool" {
+				if !pending[m.ToolCallID] {
+					http.Error(w, "unexpected or orphaned tool_call_id "+m.ToolCallID, http.StatusBadRequest)
+					return
+				}
+				delete(pending, m.ToolCallID)
+				continue
+			}
+			if len(pending) > 0 {
+				http.Error(w, "unanswered tool_calls before role "+m.Role, http.StatusBadRequest)
+				return
+			}
+			if m.Role == "assistant" {
+				for _, tc := range m.ToolCalls {
+					pending[tc.ID] = true
+				}
+			}
+		}
+		if len(pending) > 0 {
+			http.Error(w, "unanswered trailing tool_calls", http.StatusBadRequest)
+			return
+		}
+
+		mu.Lock()
+		serverReqs++
+		reqNum := serverReqs
+		if reqNum == 2 {
+			continuedSawAllAnswers = len(body.Messages) == 1+1+1+200+1 // system, user, assistant, 200 tool, continue user
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if reqNum == 1 {
+			_, _ = w.Write(firstResp)
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"continued-after-stop-ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := config.Config{
+		MaxConcurrent:  2,
+		MinAvailableMB: 64,
+		MaxOutputBytes: 4096,
+		GracePeriodMS:  500,
+		StateDir:       stateDir,
+		Roles: map[string]config.RoleConfig{
+			"scout": {
+				Backend:   "scout",
+				APIFamily: "openai",
+				BaseURL:   srv.URL + "/v1",
+				Model:     "test-model",
+				Readonly:  true,
+				Tools:     []string{"grep"},
+				MaxHeapMB: 64,
+				MaxTurns:  4,
+				TimeoutS:  30,
+			},
+		},
+	}
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	run, err := mgr.Spawn(context.Background(), SpawnRequest{Role: "scout", Workdir: workDir, Prompt: "scan files"})
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, serr := mgr.Status(run.RunID)
+		if serr != nil {
+			t.Fatalf("Status() error = %v", serr)
+		}
+		if snap.LastTool == "grep" {
+			break
+		}
+		if snap.State != StateRunning {
+			t.Fatalf("scout exited before entering tool loop: %+v", snap)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scout never emitted tool_execution_start: %+v", snap)
+		}
+		time.Sleep(500 * time.Microsecond)
+	}
+
+	stopped, err := mgr.Stop(run.RunID)
+	if err != nil || stopped.State != StateStopped || !stopped.Stopped || stopped.ExitState != procgroup.ExitProven {
+		t.Fatalf("Stop() = %+v err=%v", stopped, err)
+	}
+	rawSess, err := os.ReadFile(stopped.SessionPath)
+	if err != nil {
+		t.Fatalf("read stopped session.jsonl: %v", err)
+	}
+	if !strings.Contains(string(rawSess), "error: tool execution interrupted before completion") {
+		t.Fatalf("expected repaired interrupted tool result in session.jsonl after Stop mid-tool-loop")
+	}
+
+	mu.Lock()
+	reqsBeforeContinue := serverReqs
+	mu.Unlock()
+	if reqsBeforeContinue != 1 {
+		t.Fatalf("expected Stop mid-tool-loop during turn 1, got %d upstream requests", reqsBeforeContinue)
+	}
+
+	cont, err := mgr.Continue(context.Background(), ContinueRequest{ParentRunID: stopped.RunID, Prompt: "continue after stop"})
+	if err != nil {
+		t.Fatalf("Continue() error = %v", err)
+	}
+	cs, err := mgr.Wait(context.Background(), cont.RunID)
+	if err != nil || cs.State != StateCompleted || cs.ParentRunID != stopped.RunID || cs.FinalReply != "continued-after-stop-ok" {
+		t.Fatalf("unexpected Continue result: err=%v snap=%+v", err, cs)
+	}
+	mu.Lock()
+	sawAll := continuedSawAllAnswers
+	mu.Unlock()
+	if !sawAll {
+		t.Fatal("Continue did not transmit all 200 paired tool responses")
+	}
+}
+
 type stubFileInfo struct {
 	name string
 	mode fs.FileMode
