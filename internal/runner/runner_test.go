@@ -3073,23 +3073,56 @@ func TestManagerBoundedRunRetention(t *testing.T) {
 			t.Fatalf("expired parent %s should be pruned after read lock release, err=%v", parentID, err)
 		}
 
-		// readParentSession fails closed with ErrRunNotFound when meta.json is gone.
+		// copyParentSession fails closed with ErrRunNotFound when meta.json is gone.
+		dstDir := t.TempDir()
 		missingID := "300000000000000000000099"
 		missingSession := filepath.Join(stateDir, "runs", missingID, "child", "session.jsonl")
-		if _, err := readParentSession(stateDir, missingID, missingSession); !errors.Is(err, ErrRunNotFound) {
-			t.Fatalf("readParentSession(missing parent) err = %v, want ErrRunNotFound", err)
+		missingDst := filepath.Join(dstDir, "missing.jsonl")
+		if err := copyParentSession(stateDir, missingID, missingSession, missingDst); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("copyParentSession(missing parent) err = %v, want ErrRunNotFound", err)
+		}
+		if _, err := os.Lstat(missingDst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("copyParentSession(missing parent) created destination file, err=%v", err)
 		}
 
-		// When parent meta.json exists without session.jsonl (e.g. command backend), return nil, nil.
+		// When parent meta.json exists without session.jsonl (e.g. command backend), succeed without creating dst.
 		noSessID := "300000000000000000000002"
 		noSessDir := writeSyntheticRun(t, stateDir, JobSnapshot{
 			RunID: noSessID, Role: "ok", Backend: "command", Workdir: workDir,
 			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
 			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
 		})
-		data, err := readParentSession(stateDir, noSessID, filepath.Join(noSessDir, "child", "session.jsonl"))
-		if err != nil || data != nil {
-			t.Fatalf("readParentSession(existing parent without session) = (%v, %v), want (nil, nil)", data, err)
+		noSessDst := filepath.Join(dstDir, "no-sess.jsonl")
+		if err := copyParentSession(stateDir, noSessID, filepath.Join(noSessDir, "child", "session.jsonl"), noSessDst); err != nil {
+			t.Fatalf("copyParentSession(existing parent without session) err = %v, want nil", err)
+		}
+		if _, err := os.Lstat(noSessDst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("copyParentSession(no session) created destination file, err=%v", err)
+		}
+
+		// Existing parent with session.jsonl streams cleanly into dst.
+		withSessID := "300000000000000000000003"
+		withSessContent := []byte(`{"role":"assistant","content":"streamed"}` + "\n")
+		withSessDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: withSessID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		withSessChild := filepath.Join(withSessDir, "child")
+		if err := os.Mkdir(withSessChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		withSessSrc := filepath.Join(withSessChild, "session.jsonl")
+		if err := os.WriteFile(withSessSrc, withSessContent, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		withSessDst := filepath.Join(dstDir, "streamed.jsonl")
+		if err := copyParentSession(stateDir, withSessID, withSessSrc, withSessDst); err != nil {
+			t.Fatalf("copyParentSession(streamed) err = %v", err)
+		}
+		gotBytes, err := os.ReadFile(withSessDst)
+		if err != nil || !bytes.Equal(gotBytes, withSessContent) {
+			t.Fatalf("streamed session = (%q, %v), want %q", gotBytes, err, withSessContent)
 		}
 	})
 
@@ -3128,7 +3161,7 @@ func TestManagerBoundedRunRetention(t *testing.T) {
 
 		// 1. Even after run A finishes, is evicted from mgr.runs, and is pruned from disk
 		// by a newer run B, waitOrStopManaged on the live *managedRun still returns A's snapshot.
-		mrA, snapA, err := mgr.spawnInternal(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}, "", nil)
+		mrA, snapA, err := mgr.spawnInternal(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
