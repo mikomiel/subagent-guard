@@ -16,13 +16,13 @@ events on standard output:
 
 ```sh
 mkdir -p /workspace/example/work
-cat > /workspace/example/worker.sh <<'SH'
+cat > /workspace/example/work/worker.sh <<'SH'
 #!/bin/sh
 set -eu
 printf '%s\n' '{"type":"tool_execution_start","toolName":"read"}'
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"demo reply"}],"usage":{"input":4,"output":2,"totalTokens":6}}}'
 SH
-chmod +x /workspace/example/worker.sh
+chmod +x /workspace/example/work/worker.sh
 ```
 
 Save this configuration as `/workspace/example/quickstart.json`:
@@ -35,7 +35,7 @@ Save this configuration as `/workspace/example/quickstart.json`:
   "roles": {
     "demo": {
       "backend": "command",
-      "command": ["/bin/sh", "/workspace/example/worker.sh"],
+      "command": ["/bin/sh", "/workspace/example/work/worker.sh"],
       "readonly": true,
       "max_heap_mb": 64,
       "timeout_s": 30
@@ -60,19 +60,21 @@ The command prints one JSON run snapshot on stdout. The important fields are
 the supervisor's own observations, not anything the worker claims:
 
 - `state` and `exit_state`: `completed` and `proven` mean the leader exited
-  successfully, remaining members of its process group were reaped, and
-  inherited pipes drained. They do not prove that a descendant which spawned a
-  separate session and closed inherited pipes stayed in that group. This
-  example does not enable Bubblewrap; set `sandbox.enabled: true` when you need
-  filesystem confinement.
+  successfully, no live process-group members remained, and inherited pipes
+  drained. They do not prove that a descendant which spawned a separate session
+  and closed inherited pipes stayed in that group. This example does not enable
+  Bubblewrap; set `sandbox.enabled: true` when you need filesystem confinement.
+  The worker script lives inside the workdir so it remains reachable when
+  Bubblewrap mounts only the workdir.
 - `supervisor_evidence` (in the MCP envelope) and the snapshot's `sandbox`,
   `hooks`, `changed_paths`, and `diff_stat`: observed by the supervisor.
 - `final_reply`, `turns`, `last_tool`, and `usage`: parsed from worker output.
   In the MCP envelope these appear under `worker_output` with
   `"untrusted": true`; do not treat them as verified facts.
 - `available_mb` and `reserved_mb`: the memory admission decision.
-- `stderr_path`, `output_path`, and `session_path`: run artifacts under the
-  state directory.
+- `stderr_path`, `output_path`, and `session_path`: paths under the state
+  directory. `session_path` is a potential artifact: a fresh `command` run does
+  not create it, while session-backed roles such as `pi` and `scout` write it.
 
 Inspect the run later by ID with the CLI:
 
