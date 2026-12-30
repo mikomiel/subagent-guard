@@ -12,6 +12,12 @@ run in the clients.
 
 ## Prerequisites
 
+`subagent-guard` admits every worker, including `scout`, through the memory
+guard that reads `/proc/meminfo` and fails closed when it is unavailable. Run
+the server on a Linux host with readable `/proc/meminfo` that meets the
+configured `min_available_mb`; a native macOS or Windows server can start but
+every `subagent_spawn` will fail admission.
+
 1. Install the `subagent-guard` binary (release archive or
    `go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest`).
 2. Create your operator configuration JSON, such as
@@ -68,11 +74,14 @@ together with the workflow skill.
 
 ## Claude Desktop
 
-Open the configuration file:
+On a Linux host, open the configuration file:
 
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Linux: `~/.config/Claude/claude_desktop_config.json`
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+
+The macOS path (`~/Library/Application Support/Claude/claude_desktop_config.json`)
+and Windows path (`%APPDATA%\Claude\claude_desktop_config.json`) can start the
+stdio server, but worker admission still needs a Linux host with
+`/proc/meminfo`; connect the desktop client to a Linux server process instead.
 
 ```json
 {
@@ -157,10 +166,10 @@ Add to `opencode.json`:
 ## Client environment notes
 
 - `subagent-guard` reads worker admission and host state from the supervisor
-  host: `/proc/meminfo`, the state directory, the configured workdir, and
-  Bubblewrap for `pi`/`command` roles. Run the client on a Linux host that meets
-  those prerequisites for confined roles; `scout` roles run in-process without
-  Bubblewrap.
+  host: `/proc/meminfo` for every backend, the state directory, the configured
+  workdir, and Bubblewrap for `pi`/`command` roles with sandbox enabled. Run the
+  client on a Linux host that meets those prerequisites; `scout` roles run
+  in-process without Bubblewrap but still require readable `/proc/meminfo`.
 - Hooks configured in the JSON run with the privileges of the account that
   launched the MCP server. Point them only at operator-reviewed executables.
 - The server writes diagnostics and panic logs only to stderr. Enable stderr

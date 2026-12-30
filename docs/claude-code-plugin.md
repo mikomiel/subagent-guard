@@ -10,9 +10,10 @@ a release archive or with Go:
 go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest
 ```
 
-The binary must be on the `PATH` of the shell that starts Claude Code. You also
-need an operator configuration JSON file, such as
-`/workspace/example/subagent-guard.json`.
+The binary must be on the `PATH` of the shell that starts Claude Code on a
+Linux host with readable `/proc/meminfo` (every backend, including `scout`,
+fails admission otherwise). You also need an operator configuration JSON file,
+such as `/workspace/example/subagent-guard.json`.
 
 ## Install
 

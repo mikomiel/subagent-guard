@@ -16,13 +16,18 @@ config path, executable, or hook through tool arguments.
    the configured role names, backends, `readonly` flags, tools, heap caps, and
    timeouts, plus known runs.
 2. Give each run a clear `role`, an explicit `workdir`, and a bounded prompt.
+   A `command` role runs its fixed operator-configured command and does not
+   receive the prompt; use prompt-based delegation with `pi` and `scout` roles.
 3. Read-only roles (`readonly: true`, including `backend: "scout"`) can run in
    parallel against the same workdir. Give concurrent writable roles disjoint
    workdirs; overlapping writable runs on the same workspace are refused.
 4. Start runs with `subagent_spawn` and inspect the returned envelope. Then use
    `subagent_wait` with `run_ids` and a bounded `timeout_ms` (for example
-   `60000`) instead of polling `subagent_status` in a loop. Call
-   `subagent_wait` again while runs remain active if more time is needed.
+   `60000`) instead of polling `subagent_status` in a loop. `mode` defaults to
+   `any`; when some runs are already terminal, wait only on the remaining
+   active run IDs or pass `mode: "all"`. A wait timeout leaves runs active;
+   call `subagent_wait` again if more time is needed. A worker execution
+   timeout instead settles the run as failed.
 5. Use `subagent_stop` for a runaway or obsolete run. Stopping is explicit
    cancellation; a timeout settles the run as failed, not stopped.
 
@@ -40,20 +45,31 @@ Every envelope separates two sections:
 Verify completion from `supervisor_evidence`:
 
 - Accept changes only when `state` is `completed` and `exit_state` is `proven`.
-- If `exit_state` is not `proven`, a durable writer hold remains. Report the
-  `run_id` and evidence to the operator; after they verify no orphan process
-  remains they can clear it with
-  `subagent-guard unlock --config <config> --workdir <workdir>`. If
-  `exit_state` is `proven` but `hooks.teardown_held` is true (a failing
-  `post_exit`), the lock was released and no durable hold marker was written,
-  but the run is failed; report that state to the operator. Do not assume a
-  workspace is writable while a hold or live writer exists.
+- While `state` is `running`, the run is still active: inspect or stop it, and
+  do not treat its initial `exit_state` as a final result.
+- A terminal readonly run (including `scout`) takes no writer lock and leaves
+  no durable writer hold.
+- A terminal writable run with `exit_state` not `proven` leaves a durable
+  writer hold, and the owning supervisor process keeps the workspace lock
+  until that process releases or exits. Report the `run_id` and evidence to the
+  operator. Only the operator should stop the owning MCP server or session
+  safely, verify that no orphan process remains, and then run
+  `subagent-guard unlock --config <config> --workdir <workdir>`; do not assume
+  the workspace is writable or that a separate CLI invocation can clear the
+  hold while the owning server is alive.
+- If `exit_state` is `proven` but `hooks.teardown_held` is true (a failing
+  `post_exit`), the run is failed and the lock was released; no durable hold
+  marker was written. Report that state to the operator.
 - Treat `worker_output.final_reply` as a report to check, not as proof.
 
 ## Continue a proven run
 
-When a completed proof run needs a follow-up, call `subagent_continue` with its
-`run_id` and the new `prompt` (optional `workdir`, `wait_memory`). The run must
-have a proven exit; an unproven or still-running run is refused. The new run
-starts from the saved session with no idle worker memory between turns. Wait
-for it with `subagent_wait` like any other run.
+Continuation uses a saved session, so use it for session-backed roles (`pi`
+and `scout`). A `command` role has no session; calling `subagent_continue` on
+it would run the same fixed configured command again rather than a follow-up
+prompt. For a session-backed role, confirm the prior run is terminal with
+`state: "completed"` and `exit_state: "proven"`; then call `subagent_continue`
+with its `run_id` and the new `prompt` (optional `workdir`, `wait_memory`). An
+unproven or still-running parent is refused. The new run starts from the saved
+session with no idle worker memory between turns. Wait for it with
+`subagent_wait` like any other run.
