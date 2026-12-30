@@ -115,6 +115,21 @@ jobs:
             echo "::error::the registry cannot say whether $IMAGE:$VERSION exists"
             exit 1
           fi
+      - name: Verify an existing image tag belongs to this release
+        if: steps.existing.outputs.digest != ''
+        env:
+          DIGEST: ${{ steps.existing.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle-from-oci \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA"
+          printed="$(docker run --rm --network none --read-only --cap-drop=ALL "$IMAGE@$DIGEST" --version)"
+          test "$printed" = "{\"name\":\"subagent-guard\",\"version\":\"$VERSION\"}"
       - if: steps.existing.outputs.digest == ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
