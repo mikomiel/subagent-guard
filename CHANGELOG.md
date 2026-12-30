@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0](https://github.com/mikomiel/subagent-guard/compare/v0.3.1...v0.4.0) (2026-12-30)
+
+
+### Features
+
+* **cli:** add preflight check, doctor, and status --all ([#42](https://github.com/mikomiel/subagent-guard/issues/42)) ([7cf612a](https://github.com/mikomiel/subagent-guard/commit/7cf612a92a06e7f9f91510ee577f8bfe379f2806))
+
+
+### Bug Fixes
+
+* **pi:** retry completion wakeups when sendMessage fails ([#25](https://github.com/mikomiel/subagent-guard/issues/25)) ([39e84bd](https://github.com/mikomiel/subagent-guard/commit/39e84bd8c1cd6a0f0ec2b2bcc9c637f8ffd3390b)), refs [#20](https://github.com/mikomiel/subagent-guard/issues/20)
+* **runner:** bound in-memory, disk, and Pi session run retention ([#34](https://github.com/mikomiel/subagent-guard/issues/34)) ([7b322d1](https://github.com/mikomiel/subagent-guard/commit/7b322d18177e76632caf7cc4231b57c1e2c81676))
+* **runner:** detect further edits to already-dirty files in changed_paths ([#28](https://github.com/mikomiel/subagent-guard/issues/28)) ([c73dfcf](https://github.com/mikomiel/subagent-guard/commit/c73dfcf8416e0b9df5705b752b57a46d7fd098e5)), refs [#22](https://github.com/mikomiel/subagent-guard/issues/22)
+* **runner:** report worker timeouts consistently as failed, not stopped ([#26](https://github.com/mikomiel/subagent-guard/issues/26)) ([36d7567](https://github.com/mikomiel/subagent-guard/commit/36d7567d9109d9297b1308c8beccb9c6ba781a45)), refs [#21](https://github.com/mikomiel/subagent-guard/issues/21)
+* **sandbox:** pass allowlisted env via filtered cmd.Env instead of bwrap argv ([#52](https://github.com/mikomiel/subagent-guard/issues/52)) ([afbd5ae](https://github.com/mikomiel/subagent-guard/commit/afbd5ae7bff459f286a5e5811a49c1ca60474518))
+* **scout:** bound find traversal at max_results and honor ctx in readBoundedLine ([#30](https://github.com/mikomiel/subagent-guard/issues/30)) ([e8bdee7](https://github.com/mikomiel/subagent-guard/commit/e8bdee7d860cefd7b2e8130e12d8c4d97a504885)), refs [#29](https://github.com/mikomiel/subagent-guard/issues/29)
+* **scout:** persist and repair consistent transcripts on interruption ([#27](https://github.com/mikomiel/subagent-guard/issues/27)) ([dbadaea](https://github.com/mikomiel/subagent-guard/commit/dbadaea21e206ad09ccdc5cb37b88adc7a45c9d0)), refs [#19](https://github.com/mikomiel/subagent-guard/issues/19)
+* **scout:** preserve reasoning_content across OpenAI tool loops ([#54](https://github.com/mikomiel/subagent-guard/issues/54)) ([d434f9c](https://github.com/mikomiel/subagent-guard/commit/d434f9c4c34b504824d696714b3c045910a5a977))
+* **security:** require absolute host paths and private state directories ([#33](https://github.com/mikomiel/subagent-guard/issues/33)) ([957e919](https://github.com/mikomiel/subagent-guard/commit/957e9195825bb4d8b60ae6e17b0c692f33a6d9f5))
+
 ## [0.3.1](https://github.com/mikomiel/subagent-guard/compare/v0.3.0...v0.3.1) (2026-12-29)
 
 
