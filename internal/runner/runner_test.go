@@ -2141,6 +2141,16 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 	boundCfg := unboundCfg
 	boundCfg.StateDir = filepath.Join(canonTmp, "state-bound")
 	boundCfg.Sandbox.ReadOnlyBinds = []string{piTree}
+	boundCfg.Sandbox.EnvAllowlist = []string{"TEST_SG_SANDBOX"}
+	boundCfg.Roles = map[string]config.RoleConfig{
+		"custom": {
+			Backend:      "pi",
+			Binary:       treePi,
+			EnvAllowlist: []string{"TEST_SG_ROLE"},
+			MaxHeapMB:    128,
+			TimeoutS:     30,
+		},
+	}
 	var inspectedStageDir string
 	boundMgr, err := NewManager(Options{
 		Config:         boundCfg,
@@ -2165,6 +2175,26 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 			}
 			if !hasSeq("--", treePi) {
 				return LaunchSpec{}, nil, fmt.Errorf("missing custom binary inner argv in %v", spec.Argv)
+			}
+			for _, forbidden := range []string{"TEST_SG_SANDBOX", "sandbox-ok", "TEST_SG_ROLE", "role-ok"} {
+				if slices.Contains(spec.Argv, forbidden) {
+					return LaunchSpec{}, nil, fmt.Errorf("allowlisted env %q leaked into argv: %v", forbidden, spec.Argv)
+				}
+			}
+			for _, wantEnv := range []string{
+				"TEST_SG_SANDBOX=sandbox-ok",
+				"TEST_SG_ROLE=role-ok",
+				"HOME=" + sandbox.ContainerHome,
+				"PI_CODING_AGENT_DIR=" + sandbox.ContainerAgentDir,
+			} {
+				if !slices.Contains(spec.Env, wantEnv) {
+					return LaunchSpec{}, nil, fmt.Errorf("missing %q in spec.Env: %v", wantEnv, spec.Env)
+				}
+			}
+			for _, entry := range spec.Env {
+				if strings.HasPrefix(entry, "TEST_SG_UNLISTED=") {
+					return LaunchSpec{}, nil, fmt.Errorf("unlisted env leaked into spec.Env: %q", entry)
+				}
 			}
 			modelsFile := filepath.Join(stageDir, "models.json")
 			fi, serr := os.Stat(modelsFile)

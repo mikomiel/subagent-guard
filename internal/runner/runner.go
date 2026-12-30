@@ -535,6 +535,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 				return JobSnapshot{}, perr
 			}
 			spec.Argv = plan.Argv
+			spec.Env = plan.Env
 			spec.Workdir = plan.Workdir
 			sandboxDiag = SandboxDiag{
 				Enabled:      true,

@@ -71,9 +71,11 @@ type PlanRequest struct {
 	HostEnv    []string
 }
 
-// Plan holds the computed Bubblewrap command line and resolved metadata.
+// Plan holds the computed Bubblewrap command line, filtered child environment,
+// and resolved metadata.
 type Plan struct {
 	Argv         []string
+	Env          []string
 	Workdir      string
 	AllowNetwork bool
 	Readonly     bool
@@ -237,9 +239,10 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 	if allowNet {
 		argv = append(argv, "--share-net")
 	}
-	argv = append(argv, "--cap-drop", "ALL", "--clearenv")
+	argv = append(argv, "--cap-drop", "ALL")
 
-	argv = appendEnvAllowlist(argv, req.HostEnv, req.Sandbox.EnvAllowlist, req.Role.EnvAllowlist, req.Role.MaxHeapMB)
+	env, fixedArgs := buildSandboxEnv(req.HostEnv, req.Sandbox.EnvAllowlist, req.Role.EnvAllowlist, req.Role.MaxHeapMB)
+	argv = append(argv, fixedArgs...)
 
 	argv = append(argv, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
 
@@ -347,6 +350,7 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 
 	return Plan{
 		Argv:         argv,
+		Env:          env,
 		Workdir:      canonWork,
 		AllowNetwork: allowNet,
 		Readonly:     req.Role.Readonly,
@@ -507,7 +511,7 @@ func (p *Planner) canonicalizeMaybeMissing(dir string) (string, error) {
 	return "", err
 }
 
-func appendEnvAllowlist(argv, hostEnv, sandboxAllow, roleAllow []string, maxHeapMB int) []string {
+func buildSandboxEnv(hostEnv, sandboxAllow, roleAllow []string, maxHeapMB int) (env []string, fixedArgs []string) {
 	envMap := make(map[string]string, len(hostEnv))
 	for _, entry := range hostEnv {
 		k, v, ok := strings.Cut(entry, "=")
@@ -528,22 +532,30 @@ func appendEnvAllowlist(argv, hostEnv, sandboxAllow, roleAllow []string, maxHeap
 		}
 	}
 
-	argv = append(
-		argv,
-		"--setenv", "PATH", pathVal,
+	// Keep only fixed non-secret container constants in argv so they survive
+	// AT_SECURE if bwrap is setuid-root, while keeping all host and allowlisted
+	// values strictly in cmd.Env (never in /proc/<pid>/cmdline).
+	fixedArgs = []string{
 		"--setenv", "HOME", ContainerHome,
 		"--setenv", "TMPDIR", "/tmp",
 		"--setenv", "PI_CODING_AGENT_DIR", ContainerAgentDir,
-	)
+	}
+	env = []string{
+		"HOME=" + ContainerHome,
+		"PATH=" + pathVal,
+		"PI_CODING_AGENT_DIR=" + ContainerAgentDir,
+		"TMPDIR=/tmp",
+	}
 	if nodeVal != "" {
-		argv = append(argv, "--setenv", "NODE_OPTIONS", nodeVal)
+		fixedArgs = append(fixedArgs, "--setenv", "NODE_OPTIONS", nodeVal)
+		env = append(env, "NODE_OPTIONS="+nodeVal)
 	}
 
 	seen := make(map[string]struct{}, len(sandboxAllow)+len(roleAllow))
 	allowed := make([]string, 0, len(sandboxAllow)+len(roleAllow))
 	for _, list := range [][]string{sandboxAllow, roleAllow} {
 		for _, name := range list {
-			if name == "" || fixedEnvKeys[name] {
+			if name == "" || strings.ContainsAny(name, "=\x00") || fixedEnvKeys[name] {
 				continue
 			}
 			if _, dup := seen[name]; dup {
@@ -556,10 +568,11 @@ func appendEnvAllowlist(argv, hostEnv, sandboxAllow, roleAllow []string, maxHeap
 	slices.Sort(allowed)
 	for _, name := range allowed {
 		if val, ok := envMap[name]; ok {
-			argv = append(argv, "--setenv", name, val)
+			env = append(env, name+"="+val)
 		}
 	}
-	return argv
+	slices.Sort(env)
+	return env, fixedArgs
 }
 
 func rewritePiSession(argv []string, newPath string) {
