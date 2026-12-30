@@ -85,7 +85,7 @@ jobs:
             jq --exit-status --arg version "$VERSION" '.name == "subagent-guard" and .version == $version'
 
   image:
-    needs: verify
+    needs: [verify, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

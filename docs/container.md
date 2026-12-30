@@ -33,7 +33,8 @@ at the same path read-only:
         "-v", "/workspace/example/project:/workspace/example/project:ro",
         "-e", "SUBAGENT_GUARD_CONFIG=/config/subagent-guard.json",
         "-e", "EXAMPLE_API_KEY",
-        "ghcr.io/mikomiel/subagent-guard:X.Y.Z"
+        "ghcr.io/mikomiel/subagent-guard:X.Y.Z",
+        "mcp"
       ],
       "env": {
         "EXAMPLE_API_KEY": "${EXAMPLE_API_KEY}"
@@ -62,11 +63,17 @@ not leave the container, or roles that do not use HTTP).
   the container and Bubblewrap in Linux user/mount namespaces. The distroless
   image contains neither a shell nor Node/Pi, and default container runtimes
   restrict unprivileged user namespaces. Use the host binary or a custom image
-  that adds the required binaries and namespace support. Fail-closed behavior
-  is unchanged: missing tools or namespaces deny the launch rather than running
-  unconfined.
+  that adds the required binaries and namespace support. Per-worker
+  fail-closed confinement requires `sandbox.enabled: true` in the configuration
+  (a present `sandbox` block defaults it to `true`); omitting the `sandbox`
+  block defaults it to `false`, so `command` and `pi` workers run unconfined by
+  the supervisor's planner even inside the container. Container isolation alone
+  does not enforce per-worker Bubblewrap confinement.
 - **Hooks** must be executables mounted into the image and are run with the
   container user's privileges.
+- **Workspace Git observation** needs a `git` executable; the distroless image
+  does not include Git. Without it, `changed_paths` and `diff_stat` observation
+  is empty, so absence of changes is not evidence of a clean workspace.
 
 ## Check where an image comes from
 
