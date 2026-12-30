@@ -48,12 +48,23 @@ For a read-only `scout` role, mount the workspace at the same path read-only:
 }
 ```
 
-Set `sandbox.allowed_workdir_roots` to the mounted workspace path (for example
-`["/workspace/example/project"]`) in the role configuration so callers cannot
-select any other container directory as their workdir. With the default empty
-allowlist any otherwise safe directory is selectable; mounting the configuration
-under `/etc` keeps it outside selectable workdirs even before you narrow the
-allowlist.
+Add a top-level `sandbox` block (not inside a role) so callers cannot select any
+container directory other than the mounted workspace as their workdir, and
+allow network access for the Scout endpoint:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "allow_network": true,
+    "allowed_workdir_roots": ["/workspace/example/project"]
+  }
+}
+```
+
+With the default empty allowlist any otherwise safe directory is selectable;
+mounting the configuration under `/etc` keeps it outside selectable workdirs
+even before you narrow the allowlist.
 
 Replace `X.Y.Z` with a released version tag; there is no moving `latest`
 tag. Keep `-i` so the server receives MCP messages on stdin; do not add `-t`. Pass
