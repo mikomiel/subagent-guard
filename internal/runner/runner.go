@@ -539,6 +539,7 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 				return JobSnapshot{}, perr
 			}
 			spec.Argv = plan.Argv
+			spec.Env = plan.Env
 			spec.Workdir = plan.Workdir
 			sandboxDiag = SandboxDiag{
 				Enabled:      true,
@@ -549,6 +550,9 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		}
 
 		// Apply systemd-run cgroup MemoryMax strictly outside Bubblewrap.
+		// systemd-run --user --scope executes bwrap directly in the caller's process
+		// (systemd-run(1)), so bwrap inherits the filtered spec.Env rather than the
+		// systemd user manager's environment.
 		if m.cfg.CgroupMemoryMax {
 			spec.Argv = memguard.WrapCgroupMemoryMax(spec.Argv, role.MaxHeapMB)
 		}

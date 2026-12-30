@@ -117,22 +117,26 @@ func TestPlannerScoutAndWriterArgv(t *testing.T) {
 		"PATH=/usr/bin:/bin",
 		"SECRET_TOKEN=xyz",
 		"ALLOWED_FLAG=1",
+		"API_KEY=synthetic-secret-value",
+		"ROLE_KEY=synthetic-role-secret",
 		"HOME=/unexpected",
 		"NODE_OPTIONS=--require /tmp/untrusted.js",
 	}
 
-	// Readonly scout: RO workspace, no network, merged-/usr symlinks, secret stripped.
+	// Readonly scout: RO workspace, no network, merged-/usr symlinks, secret stripped,
+	// allowlisted values passed via Plan.Env instead of bwrap argv.
 	scoutPlan, err := p.Plan(PlanRequest{
 		Sandbox: config.SandboxConfig{
 			Enabled:      true,
 			Fallback:     "fail",
 			AllowNetwork: false,
-			EnvAllowlist: []string{"ALLOWED_FLAG", "HOME", "NODE_OPTIONS"},
+			EnvAllowlist: []string{"ALLOWED_FLAG", "API_KEY", "HOME", "NODE_OPTIONS", "BAD=KEY", ""},
 		},
 		Role: config.RoleConfig{
-			Backend:   "pi",
-			Readonly:  true,
-			MaxHeapMB: 384,
+			Backend:      "pi",
+			Readonly:     true,
+			EnvAllowlist: []string{"ROLE_KEY", "API_KEY"},
+			MaxHeapMB:    384,
 		},
 		Workdir:    workDir,
 		StateDir:   stateDir,
@@ -145,8 +149,11 @@ func TestPlannerScoutAndWriterArgv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scout Plan() error = %v", err)
 	}
-	if !containsSeq(scoutPlan.Argv, "--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL", "--clearenv") {
+	if !containsSeq(scoutPlan.Argv, "--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL") {
 		t.Fatalf("missing isolation flags: %v", scoutPlan.Argv)
+	}
+	if slices.Contains(scoutPlan.Argv, "--clearenv") {
+		t.Fatalf("unexpected --clearenv in argv (breaks filtered cmd.Env inheritance): %v", scoutPlan.Argv)
 	}
 	if containsSeq(scoutPlan.Argv, "--share-net") || containsSeq(scoutPlan.Argv, "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf") {
 		t.Fatalf("network leaked into scout plan: %v", scoutPlan.Argv)
@@ -158,12 +165,41 @@ func TestPlannerScoutAndWriterArgv(t *testing.T) {
 		t.Fatalf("expected RO workspace bind: %v", scoutPlan.Argv)
 	}
 	if !containsSeq(scoutPlan.Argv, "--setenv", "HOME", ContainerHome) ||
-		!containsSeq(scoutPlan.Argv, "--setenv", "NODE_OPTIONS", "--max-old-space-size=384") ||
-		!containsSeq(scoutPlan.Argv, "--setenv", "ALLOWED_FLAG", "1") {
-		t.Fatalf("unexpected setenv allowlist: %v", scoutPlan.Argv)
+		!containsSeq(scoutPlan.Argv, "--setenv", "TMPDIR", "/tmp") ||
+		!containsSeq(scoutPlan.Argv, "--setenv", "PI_CODING_AGENT_DIR", ContainerAgentDir) ||
+		!containsSeq(scoutPlan.Argv, "--setenv", "NODE_OPTIONS", "--max-old-space-size=384") {
+		t.Fatalf("missing fixed container setenv entries: %v", scoutPlan.Argv)
 	}
-	if slices.Contains(scoutPlan.Argv, "SECRET_TOKEN") || slices.Contains(scoutPlan.Argv, "xyz") || slices.Contains(scoutPlan.Argv, "/tmp/untrusted.js") {
-		t.Fatalf("secret or untrusted NODE_OPTIONS leaked into argv: %v", scoutPlan.Argv)
+	if containsSeq(scoutPlan.Argv, "--setenv", "PATH") {
+		t.Fatalf("host PATH leaked into argv: %v", scoutPlan.Argv)
+	}
+	for _, forbidden := range []string{
+		"ALLOWED_FLAG", "API_KEY", "synthetic-secret-value",
+		"ROLE_KEY", "synthetic-role-secret",
+		"SECRET_TOKEN", "xyz", "/tmp/untrusted.js",
+	} {
+		if slices.Contains(scoutPlan.Argv, forbidden) {
+			t.Fatalf("env name or value %q leaked into argv: %v", forbidden, scoutPlan.Argv)
+		}
+	}
+	for _, wantEnv := range []string{
+		"HOME=" + ContainerHome,
+		"TMPDIR=/tmp",
+		"PI_CODING_AGENT_DIR=" + ContainerAgentDir,
+		"NODE_OPTIONS=--max-old-space-size=384",
+		"PATH=/usr/bin:/bin",
+		"ALLOWED_FLAG=1",
+		"API_KEY=synthetic-secret-value",
+		"ROLE_KEY=synthetic-role-secret",
+	} {
+		if !slices.Contains(scoutPlan.Env, wantEnv) {
+			t.Fatalf("missing %q in Plan.Env: %v", wantEnv, scoutPlan.Env)
+		}
+	}
+	for _, envEntry := range scoutPlan.Env {
+		if strings.HasPrefix(envEntry, "SECRET_TOKEN=") || envEntry == "HOME=/unexpected" || strings.Contains(envEntry, "/tmp/untrusted.js") {
+			t.Fatalf("unexpected env entry leaked into Plan.Env: %q", envEntry)
+		}
 	}
 	if !containsSeq(scoutPlan.Argv, "--session", ContainerSessionPath) {
 		t.Fatalf("pi --session was not rewritten: %v", scoutPlan.Argv)

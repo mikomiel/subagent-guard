@@ -43,8 +43,12 @@ subagent-guard run --config /workspace/example/subagent-guard.json \
 | `pi_models_path` | string | empty | Absolute path, not `/`, no CR/LF. For `backend: "pi"` roles with `sandbox.enabled: true`, the path must be an existing regular non-symlink file containing a JSON object of at most 1 MiB; a validated copy is staged as `models.json` under the read-only `$PI_CODING_AGENT_DIR` mount. Malformed or unreadable files fail the launch closed. |
 
 The Bubblewrap command always includes `--die-with-parent --new-session
---unshare-all --cap-drop ALL --clearenv`, pins `PATH`, `HOME`, `TMPDIR`,
-`PI_CODING_AGENT_DIR`, and `NODE_OPTIONS`, and applies the heap cap through
+--unshare-all --cap-drop ALL` and launches with a filtered `cmd.Env` containing
+only fixed container defaults (`PATH`, `HOME`, `TMPDIR`, `PI_CODING_AGENT_DIR`,
+and `NODE_OPTIONS`) plus explicitly allowlisted variables so allowlisted
+credentials never appear in Bubblewrap argv. Only the fixed non-secret container
+constants (`HOME`, `TMPDIR`, `PI_CODING_AGENT_DIR`, and `NODE_OPTIONS`) are
+also passed via `--setenv`, and the heap cap is applied through
 `NODE_OPTIONS=--max-old-space-size=<max_heap_mb>`. Missing `bwrap`, missing
 `/usr`, invalid `.git` pointers, inaccessible mounts, or any planner error
 denies the launch.
