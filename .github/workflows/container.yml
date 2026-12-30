@@ -1,0 +1,94 @@
+name: container
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - server.json
+      - internal/buildinfo/**
+      - cmd/**
+      - internal/**
+      - go.mod
+      - go.sum
+      - .github/workflows/container.yml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --platform linux/amd64 --build-arg VERSION=0.0.1 --tag subagent-guard:check .
+      - name: Run the image and list MCP tools over stdio
+        env:
+          IMAGE: subagent-guard:check
+        run: |
+          set -euo pipefail
+          printed="$(docker run --rm --network none --read-only --cap-drop=ALL "$IMAGE" --version)"
+          test "$printed" = '{"name":"subagent-guard","version":"0.0.1"}'
+
+          mkdir -p "$RUNNER_TEMP/cfg"
+          cat > "$RUNNER_TEMP/cfg/subagent-guard.json" <<'JSON'
+          {
+            "min_available_mb": 64,
+            "roles": {
+              "demo": {
+                "backend": "command",
+                "command": ["/bin/true"],
+                "readonly": true,
+                "max_heap_mb": 64,
+                "timeout_s": 30
+              }
+            }
+          }
+          JSON
+          answers="$RUNNER_TEMP/answers"
+          : > "$answers"
+          wait_for() {
+            for _ in $(seq 60); do
+              if grep -q "\"id\":$1[,}]" "$answers"; then return 0; fi
+              sleep 0.5
+            done
+            echo "no answer to request $1" >&2
+            return 1
+          }
+          # shellcheck disable=SC2094  # The loop reads the answers while the container writes them.
+          {
+            echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}'
+            wait_for 1
+            echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+            echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+            wait_for 2
+          } | docker run -i --rm --network none --read-only --cap-drop=ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+            -v "$RUNNER_TEMP/cfg:/config:ro" "$IMAGE" mcp --config /config/subagent-guard.json > "$answers"
+          jq -se 'any(.[]; .id == 1 and .result.serverInfo.version == "0.0.1")' "$answers"
+          jq -se 'any(.[] | select(.id == 2) | .result.tools[]; .name == "subagent_spawn")' "$answers"
+      - name: Validate the MCP registry entry and image label
+        run: |
+          set -euo pipefail
+          label="$(docker inspect --format '{{index .Config.Labels "io.modelcontextprotocol.server.name"}}' subagent-guard:check)"
+          test "$label" = "$(jq -r .name server.json)"
+
+          mkdir -p "$RUNNER_TEMP/entry"
+          sed 's/@VERSION@/0.0.1/g' server.json > "$RUNNER_TEMP/entry/server.json"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/entry/publisher.tar.gz" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz"
+          echo "f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694  $RUNNER_TEMP/entry/publisher.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/entry/publisher.tar.gz" -C "$RUNNER_TEMP/entry" mcp-publisher
+          "$RUNNER_TEMP/entry/mcp-publisher" validate "$RUNNER_TEMP/entry/server.json"

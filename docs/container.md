@@ -1,0 +1,97 @@
+# Container image
+
+`ghcr.io/mikomiel/subagent-guard` holds the same program as the release
+archives and `go install`, for Linux on `amd64` and `arm64`. The image exists
+from the first release that contains it; the [GitHub releases](https://github.com/mikomiel/subagent-guard/releases)
+list the versions.
+
+A version tag has no `v`, as in `ghcr.io/mikomiel/subagent-guard:X.Y.Z`. It does
+not move to another image. Each release publishes immutable version tags; there
+is no moving `latest` tag.
+
+The image is built from `gcr.io/distroless/static-debian13:nonroot`. It has no
+shell and runs as user `65532`. The program writes no files unless you run
+workers (then its state directory needs a writable mount), so run it with
+`--read-only --cap-drop=ALL` and a bounded writable `/tmp` when state is needed.
+
+## Run it from an MCP client
+
+Mount the configuration file read-only and point `SUBAGENT_GUARD_CONFIG` at the
+path inside the container. For a read-only `scout` role, mount the workspace
+at the same path read-only:
+
+```json
+{
+  "mcpServers": {
+    "subagent-guard": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "--read-only", "--cap-drop=ALL",
+        "--network", "none",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        "-v", "/workspace/example/subagent-guard.json:/config/subagent-guard.json:ro",
+        "-v", "/workspace/example/project:/workspace/example/project:ro",
+        "-e", "SUBAGENT_GUARD_CONFIG=/config/subagent-guard.json",
+        "-e", "EXAMPLE_API_KEY",
+        "ghcr.io/mikomiel/subagent-guard:X.Y.Z"
+      ],
+      "env": {
+        "EXAMPLE_API_KEY": "${EXAMPLE_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+Replace `X.Y.Z` with a released version tag; there is no moving `latest`
+tag. Keep `-i` so the server receives MCP messages on stdin; do not add `-t`. Pass
+provider keys by variable name (`-e NAME`) rather than `-e NAME=value`, which
+would expose the value in the process list.
+
+## What works inside the image
+
+- **`backend: "scout"` roles** run in-process in pure Go and need only the CA
+  bundle already in the image, the mounted configuration and workspace, and a
+  writable state/tmp path. Use a network policy appropriate to the configured
+  `base_url`.
+- **`backend: "command"` and `backend: "pi"` roles** expect an executable inside
+  the container and Bubblewrap in Linux user/mount namespaces. The distroless
+  image contains neither a shell nor Node/Pi, and default container runtimes
+  restrict unprivileged user namespaces. Use the host binary or a custom image
+  that adds the required binaries and namespace support. Fail-closed behavior
+  is unchanged: missing tools or namespaces deny the launch rather than running
+  unconfined.
+- **Hooks** must be executables mounted into the image and are run with the
+  container user's privileges.
+
+## Check where an image comes from
+
+Each image has an attestation that names the workflow and the commit that built
+it. Read the manifest digest, then verify it with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+docker buildx imagetools inspect ghcr.io/mikomiel/subagent-guard:X.Y.Z \
+  --format '{{.Manifest.Digest}}'
+```
+
+```sh
+gh attestation verify oci://ghcr.io/mikomiel/subagent-guard:X.Y.Z@sha256:<digest> \
+  --repo mikomiel/subagent-guard \
+  --bundle-from-oci \
+  --signer-workflow mikomiel/subagent-guard/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+The image label `io.modelcontextprotocol.server.name` matches `server.json`,
+the manifest for the official MCP registry. `server.json` uses `@VERSION@` as
+the version placeholder, replaced by the release workflow; the registry entry
+runs the image with the `mcp` subcommand and requires
+`SUBAGENT_GUARD_CONFIG`. A client using that entry must still provide the
+read-only configuration mount and any workspace mount described above.
+
+## Registry package visibility
+
+The release workflow publishes the image with its attestation and then submits
+`server.json` to the MCP registry. If the registry refuses the image, make the
+GHCR package public for this repository and re-run the failed release jobs.

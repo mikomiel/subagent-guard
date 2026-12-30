@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mikomiel/subagent-guard",
+  "title": "Subagent Guard",
+  "description": "Low-RAM supervised background workers for coding agents with confinement and proven exit",
+  "repository": {
+    "url": "https://github.com/mikomiel/subagent-guard",
+    "source": "github"
+  },
+  "version": "@VERSION@",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/mikomiel/subagent-guard:@VERSION@",
+      "runtimeHint": "docker",
+      "transport": { "type": "stdio" },
+      "packageArguments": [
+        { "type": "positional", "value": "mcp" }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SUBAGENT_GUARD_CONFIG",
+          "description": "Absolute path inside the container to the operator JSON configuration, on a read-only mount",
+          "isRequired": true
+        }
+      ]
+    }
+  ]
+}
