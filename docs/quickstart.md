@@ -1,0 +1,98 @@
+# Quickstart
+
+This walkthrough takes an installed `subagent-guard` binary through one
+background worker run and shows how to read the result. It uses only synthetic
+paths and needs no model provider, network, or Pi installation.
+
+## 1. Run one worker
+
+The fastest first run uses the `command` backend, which launches an executable
+you configure. Copy the example script or create your own that emits NDJSON
+events on standard output:
+
+```sh
+mkdir -p /workspace/example/work
+cat > /workspace/example/worker.sh <<'SH'
+#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"tool_execution_start","toolName":"read"}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"demo reply"}],"usage":{"input":4,"output":2,"totalTokens":6}}}'
+SH
+chmod +x /workspace/example/worker.sh
+```
+
+Save this configuration as `/workspace/example/quickstart.json`:
+
+```json
+{
+  "max_concurrent": 1,
+  "min_available_mb": 64,
+  "state_dir": "/workspace/example/state",
+  "roles": {
+    "demo": {
+      "backend": "command",
+      "command": ["/bin/sh", "/workspace/example/worker.sh"],
+      "readonly": true,
+      "max_heap_mb": 64,
+      "timeout_s": 30
+    }
+  }
+}
+```
+
+Run it:
+
+```sh
+subagent-guard run \
+  --config /workspace/example/quickstart.json \
+  --role demo \
+  --workdir /workspace/example/work \
+  --prompt "demo"
+```
+
+## 2. Read the result
+
+The command prints one JSON run snapshot on stdout. The important fields are
+the supervisor's own observations, not anything the worker claims:
+
+- `state` and `exit_state`: `completed` and `proven` only when the process
+  tree exited cleanly and the group is empty.
+- `supervisor_evidence` (in the MCP envelope) and the snapshot's `sandbox`,
+  `hooks`, `changed_paths`, and `diff_stat`: observed by the supervisor.
+- `final_reply`, `turns`, `last_tool`, and `usage`: parsed from worker output.
+  In the MCP envelope these appear under `worker_output` with
+  `"untrusted": true`; do not treat them as verified facts.
+- `available_mb` and `reserved_mb`: the memory admission decision.
+- `stderr_path`, `output_path`, and `session_path`: run artifacts under the
+  state directory.
+
+List runs and configured roles at any time:
+
+```sh
+subagent-guard status --config /workspace/example/quickstart.json --all
+```
+
+To stop a running worker or clear an unproven-exit writer hold, use
+`subagent-guard unlock --config ... --workdir ...` after confirming no orphan
+process remains; see [MCP server](mcp.md).
+
+## 3. Run the repository demo
+
+The repository ships a self-contained demo that wraps the same idea in a
+script:
+
+```sh
+go build -o /tmp/subagent-guard ./cmd/subagent-guard
+SUBAGENT_GUARD_BIN=/tmp/subagent-guard examples/demo/run.sh
+```
+
+For a read-only role backed by the in-process `scout` loop over a local
+OpenAI-compatible endpoint, see [scout backend](scout.md). Its end-to-end
+offline test runs without any external service:
+
+```sh
+go test -run TestScoutDemoEndToEnd -v ./internal/runner
+```
+
+The demo workflow in CI runs both the script and this test on every pull
+request that touches the example or runner code.

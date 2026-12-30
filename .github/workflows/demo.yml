@@ -1,0 +1,52 @@
+name: demo
+
+on:
+  pull_request:
+    paths:
+      - examples/demo/**
+      - examples/example_test.go
+      - internal/runner/**
+      - cmd/**
+      - go.mod
+      - go.sum
+      - .github/workflows/demo.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the binary
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+          CGO_ENABLED: "0"
+        run: go build -o "$RUNNER_TEMP/subagent-guard" ./cmd/subagent-guard
+      - name: Run the documented demo
+        env:
+          SUBAGENT_GUARD_BIN: ${{ runner.temp }}/subagent-guard
+        run: |
+          set -euo pipefail
+          examples/demo/run.sh | tee "$RUNNER_TEMP/demo.json" |
+            jq --exit-status '.state == "completed" and .exit_state == "proven" and .final_reply == "demo reply"'
+      - name: Run the self-contained scout end-to-end test
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: go test -run TestScoutDemoEndToEnd -v ./internal/runner

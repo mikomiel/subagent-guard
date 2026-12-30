@@ -40,17 +40,14 @@ Check the installed binary version (single-line JSON on `stdout`):
 subagent-guard --version
 ```
 
-Example output:
-
-```json
-{"name":"subagent-guard","version":"0.1.0"}
-```
-
-Print CLI usage:
+Then run the [quickstart](docs/quickstart.md) to check a configuration and
+complete one worker run end to end, or run the repository demo:
 
 ```sh
-subagent-guard --help
+SUBAGENT_GUARD_BIN=/path/to/subagent-guard examples/demo/run.sh
 ```
+
+Print CLI usage with `subagent-guard --help`.
 
 ## Documentation and policies
 
