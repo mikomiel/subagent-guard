@@ -282,13 +282,10 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	if stateDir != "" {
-		if strings.TrimSpace(stateDir) == "" {
-			return Config{}, errors.New("state_dir must not be whitespace only")
+		stateDir, err = validateAbsPath("state_dir", stateDir, true)
+		if err != nil {
+			return Config{}, err
 		}
-		if strings.ContainsRune(stateDir, '\x00') {
-			return Config{}, errors.New("state_dir must not contain NUL bytes")
-		}
-		stateDir = filepath.Clean(stateDir)
 	}
 	cgroupMax, err := decodeBoolOptional("cgroup_memory_max", raw.CgroupMemoryMax)
 	if err != nil {
@@ -478,13 +475,7 @@ func decodeHookPath(field string, raw jsontext.Value) (string, error) {
 	if p == "" {
 		return "", nil
 	}
-	if strings.TrimSpace(p) == "" {
-		return "", fmt.Errorf("%s must not be whitespace only", field)
-	}
-	if strings.ContainsRune(p, '\x00') {
-		return "", fmt.Errorf("%s must not contain NUL bytes", field)
-	}
-	return filepath.Clean(p), nil
+	return validateAbsPath(field, p, true)
 }
 
 func validateAbsPath(field, p string, forbidRoot bool) (string, error) {

@@ -136,7 +136,7 @@ func TestManagerEndToEndAndContinue(t *testing.T) {
 	}
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	workDir := t.TempDir()
 	script := filepath.Join(t.TempDir(), "worker.sh")
 	body := `#!/bin/sh
@@ -264,7 +264,7 @@ func TestManagerConcurrencyAndMemRefusal(t *testing.T) {
 		MinAvailableMB: 1024,
 		MaxOutputBytes: 4096,
 		GracePeriodMS:  300,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"sleeper": {
 				Backend:   "command",
@@ -369,7 +369,7 @@ func TestManagerStopReapsChildAndGrandchild(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 4096,
 		GracePeriodMS:  250,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"tree": {
 				Backend:   "command",
@@ -459,7 +459,7 @@ func TestManagerObserveGitChangedPaths(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 4096,
 		GracePeriodMS:  1000,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"writer": {
 				Backend:   "command",
@@ -889,7 +889,7 @@ func TestManagerInvalidUTF8PersistsAndResumes(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 128,
 		GracePeriodMS:  1000,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"raw": {
 				Backend:   "command",
@@ -940,7 +940,7 @@ func TestManagerMetaWriteFailureSurfacesError(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 1024,
 		GracePeriodMS:  1000,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"ok": {
 				Backend:   "command",
@@ -1016,7 +1016,7 @@ func TestManagerPostRunGitRemovalSurfacesObservationError(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 1024,
 		GracePeriodMS:  1000,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"rmgit": {
 				Backend:   "command",
@@ -1047,7 +1047,7 @@ func TestManagerPostRunGitRemovalSurfacesObservationError(t *testing.T) {
 func TestManagerStopStaleDiskRunAndWrapCleanupOnError(t *testing.T) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	staleID := "0123456789abcdef01234567"
 	staleDir := filepath.Join(stateDir, "runs", staleID)
 	if err := os.MkdirAll(staleDir, 0o700); err != nil {
@@ -1153,7 +1153,7 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 		MinAvailableMB:  64,
 		MaxOutputBytes:  4096,
 		GracePeriodMS:   500,
-		StateDir:        t.TempDir(),
+		StateDir:        filepath.Join(t.TempDir(), "state"),
 		CgroupMemoryMax: true,
 		Sandbox: config.SandboxConfig{
 			Enabled:      true,
@@ -1226,7 +1226,7 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 			MinAvailableMB: 64,
 			MaxOutputBytes: 4096,
 			GracePeriodMS:  500,
-			StateDir:       t.TempDir(),
+			StateDir:       filepath.Join(t.TempDir(), "state"),
 			Roles: map[string]config.RoleConfig{
 				"writer": {Backend: "command", Command: []string{"/bin/sh", "-c", "sleep 2"}, Readonly: false, MaxHeapMB: 128, TimeoutS: 10},
 				"scout":  {Backend: "command", Command: []string{"/bin/sh", "-c", "true"}, Readonly: true, MaxHeapMB: 128, TimeoutS: 10},
@@ -1277,7 +1277,7 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 	}
 
 	// pre_start deny prevents launch and cleans up run dir + lock.
-	denyState := t.TempDir()
+	denyState := filepath.Join(t.TempDir(), "state")
 	denyMgr, err := NewManager(Options{
 		Config: config.Config{
 			MaxConcurrent:  1,
@@ -1313,7 +1313,7 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 			MinAvailableMB: 64,
 			MaxOutputBytes: 1024,
 			GracePeriodMS:  500,
-			StateDir:       t.TempDir(),
+			StateDir:       filepath.Join(t.TempDir(), "state"),
 			Hooks:          config.HooksConfig{PostExit: postFail, TimeoutS: 5},
 			Roles: map[string]config.RoleConfig{
 				"w": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
@@ -1343,7 +1343,7 @@ func TestManagerHooksAndUnprovenExitHold(t *testing.T) {
 		}
 	})
 	holdWork := t.TempDir()
-	holdState := t.TempDir()
+	holdState := filepath.Join(t.TempDir(), "state")
 	holdCfg := config.Config{
 		MaxConcurrent:  2,
 		MinAvailableMB: 64,
@@ -1440,7 +1440,7 @@ func TestManagerClearHeldAndRoles(t *testing.T) {
 	t.Parallel()
 
 	workDir := t.TempDir()
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	cfg := config.Config{
 		MaxConcurrent:  2,
 		MinAvailableMB: 64,
@@ -1524,9 +1524,65 @@ func TestManagerClearHeldAndRoles(t *testing.T) {
 	}
 }
 
+func TestManagerRejectsUnsafeStateDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission test")
+	}
+	t.Parallel()
+
+	role := map[string]config.RoleConfig{
+		"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+	}
+	for _, bad := range []string{"rel/state", "/"} {
+		_, err := NewManager(Options{
+			Config: config.Config{StateDir: bad, Roles: role},
+			Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+		})
+		if err == nil {
+			t.Fatalf("NewManager(state_dir=%q) succeeded, want error", bad)
+		}
+	}
+
+	base := t.TempDir()
+	openState := filepath.Join(base, "open-state")
+	if err := os.Mkdir(openState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	openMgr, err := NewManager(Options{
+		Config: config.Config{StateDir: openState, Roles: role},
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = openMgr.Close() })
+	if _, err := openMgr.Spawn(context.Background(), SpawnRequest{Role: "ok", Workdir: t.TempDir()}); err == nil {
+		t.Fatal("Spawn with 0755 state_dir succeeded, want error")
+	}
+
+	symState := filepath.Join(base, "sym-state")
+	if err := os.Symlink(t.TempDir(), symState); err != nil {
+		t.Fatal(err)
+	}
+	symMgr, err := NewManager(Options{
+		Config: config.Config{StateDir: symState, Roles: role},
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = symMgr.Close() })
+	if _, err := symMgr.Spawn(context.Background(), SpawnRequest{Role: "ok", Workdir: t.TempDir()}); err == nil {
+		t.Fatal("Spawn with symlinked state_dir succeeded, want error")
+	}
+}
+
 func TestManagerScoutBackendLifecycleAndPolicies(t *testing.T) {
 	workDir := t.TempDir()
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	if err := os.WriteFile(filepath.Join(workDir, "note.txt"), []byte("scout-observed-content\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1818,7 +1874,7 @@ func TestManagerScoutStopMidToolLoopAndContinue(t *testing.T) {
 	t.Parallel()
 
 	workDir := t.TempDir()
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	chunk := bytes.Repeat([]byte("line of searchable example text\n"), 2048)
 	for i := range 32 {
 		name := fmt.Sprintf("haystack-%02d.txt", i)
@@ -2295,7 +2351,7 @@ func TestManagerTimeoutStateClassification(t *testing.T) {
 				MinAvailableMB: 64,
 				MaxOutputBytes: 4096,
 				GracePeriodMS:  500,
-				StateDir:       t.TempDir(),
+				StateDir:       filepath.Join(t.TempDir(), "state"),
 				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
 				Roles: map[string]config.RoleConfig{
 					"sleeper": {
@@ -2341,7 +2397,7 @@ func TestManagerTimeoutStateClassification(t *testing.T) {
 				MinAvailableMB: 64,
 				MaxOutputBytes: 4096,
 				GracePeriodMS:  500,
-				StateDir:       t.TempDir(),
+				StateDir:       filepath.Join(t.TempDir(), "state"),
 				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
 				Roles: map[string]config.RoleConfig{
 					"trapper": {
@@ -2402,7 +2458,7 @@ func TestManagerTimeoutStateClassification(t *testing.T) {
 				MinAvailableMB: 64,
 				MaxOutputBytes: 4096,
 				GracePeriodMS:  500,
-				StateDir:       t.TempDir(),
+				StateDir:       filepath.Join(t.TempDir(), "state"),
 				Sandbox:        config.SandboxConfig{Enabled: true, AllowNetwork: true},
 				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
 				Roles: map[string]config.RoleConfig{
@@ -2461,7 +2517,7 @@ func TestManagerTimeoutStateClassification(t *testing.T) {
 				MinAvailableMB: 64,
 				MaxOutputBytes: 4096,
 				GracePeriodMS:  500,
-				StateDir:       t.TempDir(),
+				StateDir:       filepath.Join(t.TempDir(), "state"),
 				Hooks:          config.HooksConfig{PostExit: hookPath, TimeoutS: 5},
 				Roles: map[string]config.RoleConfig{
 					"sleeper": {
@@ -2514,7 +2570,7 @@ func TestManagerTimeoutStateClassification(t *testing.T) {
 				MinAvailableMB: 64,
 				MaxOutputBytes: 4096,
 				GracePeriodMS:  500,
-				StateDir:       t.TempDir(),
+				StateDir:       filepath.Join(t.TempDir(), "state"),
 				Roles: map[string]config.RoleConfig{
 					"sleeper": {
 						Backend:   "command",

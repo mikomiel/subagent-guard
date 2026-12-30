@@ -109,11 +109,77 @@ function ancestorHashes(canonicalPath) {
   return hashes;
 }
 
-function listHeldMarkers(stateDir) {
-  if (typeof stateDir !== "string" || !stateDir.trim()) {
-    return { entries: [], error: null };
+function stripTrailingSeparators(dirPath) {
+  const normalized = path.normalize(dirPath);
+  const root = path.parse(normalized).root;
+  let trimmed = normalized;
+  while (trimmed.length > root.length && (trimmed.endsWith(path.sep) || trimmed.endsWith("/"))) {
+    trimmed = trimmed.slice(0, -1);
   }
-  const locksDir = path.join(stateDir, "locks");
+  return trimmed;
+}
+
+function checkPrivateDir(dirPath, label) {
+  const targetPath = stripTrailingSeparators(dirPath);
+  let stat;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { exists: false, error: null };
+    }
+    return { exists: false, error: err };
+  }
+  if (stat.isSymbolicLink()) {
+    return { exists: true, error: new Error(`${label} must not be a symlink`) };
+  }
+  if (!stat.isDirectory()) {
+    return { exists: true, error: new Error(`${label} must be a directory`) };
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    return { exists: true, error: new Error(`${label} owned by unexpected uid ${stat.uid}`) };
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    return {
+      exists: true,
+      error: new Error(`${label} has unsafe permissions ${(stat.mode & 0o777).toString(8)}`),
+    };
+  }
+  return { exists: true, error: null };
+}
+
+function listHeldMarkers(stateDir) {
+  if (stateDir === null || stateDir === undefined || stateDir === "") {
+    return { locksDir: "", entries: [], error: null };
+  }
+  if (typeof stateDir !== "string" || !stateDir.trim()) {
+    return { locksDir: "", entries: [], error: new Error("state_dir must be a non-empty string") };
+  }
+  if (stateDir.includes("\0")) {
+    return { locksDir: "", entries: [], error: new Error("state_dir must not contain NUL bytes") };
+  }
+  if (!path.isAbsolute(stateDir)) {
+    return { locksDir: "", entries: [], error: new Error("state_dir must be an absolute path") };
+  }
+  const normalized = stripTrailingSeparators(stateDir);
+  if (normalized === path.parse(normalized).root || normalized === "/") {
+    return { locksDir: "", entries: [], error: new Error('state_dir must not be "/"') };
+  }
+  const locksDir = path.join(normalized, "locks");
+  const stateCheck = checkPrivateDir(normalized, "state_dir");
+  if (stateCheck.error) {
+    return { locksDir, entries: [], error: stateCheck.error };
+  }
+  if (!stateCheck.exists) {
+    return { locksDir, entries: [], error: null };
+  }
+  const locksCheck = checkPrivateDir(locksDir, "locks directory");
+  if (locksCheck.error) {
+    return { locksDir, entries: [], error: locksCheck.error };
+  }
+  if (!locksCheck.exists) {
+    return { locksDir, entries: [], error: null };
+  }
   try {
     const entries = fs.readdirSync(locksDir, { withFileTypes: true });
     return {
@@ -238,8 +304,16 @@ export function checkParentMutationGuard(event, ctx, getRuns, getStateDir = null
 
   const runs = typeof getRuns === "function" ? getRuns() : [];
   const blockingCandidates = runs.filter(isWriterBlocking);
-  const stateDir = typeof getStateDir === "function" ? getStateDir(ctx) : getStateDir;
-  const durableListing = listHeldMarkers(stateDir);
+  let stateDir = null;
+  let stateDirError = null;
+  try {
+    stateDir = typeof getStateDir === "function" ? getStateDir(ctx) : getStateDir;
+  } catch (err) {
+    stateDirError = err instanceof Error ? err : new Error(String(err));
+  }
+  const durableListing = stateDirError
+    ? { locksDir: "", entries: [], error: stateDirError }
+    : listHeldMarkers(stateDir);
   const hasDurableRisk = durableListing.error !== null || durableListing.entries.length > 0;
 
   if (blockingCandidates.length === 0 && !hasDurableRisk) {
@@ -279,6 +353,13 @@ export function checkParentMutationGuard(event, ctx, getRuns, getStateDir = null
       return {
         block: true,
         reason: `SUBAGENT_WRITER_ACTIVE: ${statusDesc} ${runId} (role=${blocker.role}) owns ${blocker.workdir}; wait for proven completion or resolve the workspace hold before running ${toolName}`,
+      };
+    }
+
+    if (stateDirError) {
+      return {
+        block: true,
+        reason: `SUBAGENT_WRITER_ACTIVE: cannot resolve guard state_dir (${stateDirError.message}); fix operator config or clear any durable workspace hold before running ${toolName}`,
       };
     }
 

@@ -5,9 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import subagentGuard from "../extensions/index.js";
-import { loadOperatorConfig } from "../lib/config.js";
+import {
+  defaultStateDir,
+  loadOperatorConfig,
+  resolveBinaryPath,
+  resolveConfigPath,
+  resolveGuardStateDir,
+} from "../lib/config.js";
 import { createDeliveryController } from "../lib/delivery.js";
-import { isWithinDir, pathsOverlap } from "../lib/guard.js";
+import { findDurableHold, isWithinDir, pathsOverlap } from "../lib/guard.js";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -354,7 +360,7 @@ function setupFixture(t, extraConfig = {}) {
   const workdirA = path.join(tmpDir, "workspace-a");
   const workdirB = path.join(tmpDir, "workspace-b");
   const outsideDir = path.join(tmpDir, "outside");
-  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(workdirA, { recursive: true });
   fs.mkdirSync(workdirB, { recursive: true });
   fs.mkdirSync(outsideDir, { recursive: true });
@@ -1175,7 +1181,7 @@ test("preserves parent edit/write guard across durable .held.json markers, resta
   const canonA = fs.realpathSync(fx.workdirA);
   const canonB = fs.realpathSync(fx.workdirB);
   const locksDir = path.join(fx.stateDir, "locks");
-  fs.mkdirSync(locksDir, { recursive: true });
+  fs.mkdirSync(locksDir, { recursive: true, mode: 0o700 });
 
   // 1. Durable .held.json blocks parent edit/write on a fresh Pi instance BEFORE subagent_enable.
   const keyA = crypto.createHash("sha256").update(canonA).digest("hex");
@@ -1925,4 +1931,186 @@ test("delivery controller retires pending retries on session switch and tree bra
   await sleep(90);
   assert.equal(treeCalls, 1);
   assert.equal(treeSent.length, 0);
+});
+
+test("rejects relative host config/binary/state paths and unsafe state/locks directories", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-hardening-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const cwd = path.join(tmpDir, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+
+  // Default binary discovery remains "subagent-guard" via PATH.
+  assert.equal(resolveBinaryPath({}, {}), "subagent-guard");
+  assert.equal(resolveBinaryPath({ binaryPath: "/workspace/example/bin/sg" }, {}), "/workspace/example/bin/sg");
+  assert.equal(resolveBinaryPath({}, { SUBAGENT_GUARD_BIN: "/workspace/example/bin/sg" }), "/workspace/example/bin/sg");
+
+  for (const badBin of ["subagent-guard", "./bin/sg", "../sg"]) {
+    assert.throws(() => resolveBinaryPath({ binaryPath: badBin }, {}), /SUBAGENT_CONFIG_ERROR.*binaryPath must be an absolute path/);
+    assert.throws(() => resolveBinaryPath({}, { SUBAGENT_GUARD_BIN: badBin }), /SUBAGENT_CONFIG_ERROR.*SUBAGENT_GUARD_BIN must be an absolute path/);
+  }
+
+  for (const badCfg of ["config.json", "./config.json", "../config.json"]) {
+    assert.throws(() => resolveConfigPath({ configPath: badCfg }, cwd, {}, tmpDir), /SUBAGENT_CONFIG_ERROR.*configPath must be an absolute path/);
+    assert.throws(() => resolveConfigPath({}, cwd, { SUBAGENT_GUARD_CONFIG: badCfg }, tmpDir), /SUBAGENT_CONFIG_ERROR.*SUBAGENT_GUARD_CONFIG must be an absolute path/);
+    assert.throws(() => loadOperatorConfig(badCfg, cwd), /SUBAGENT_CONFIG_ERROR.*configPath must be an absolute path/);
+  }
+
+  const relStateCfg = path.join(tmpDir, "rel-state.json");
+  fs.writeFileSync(relStateCfg, JSON.stringify({ state_dir: "rel/state", roles: { r: { backend: "pi" } } }));
+  assert.throws(() => loadOperatorConfig(relStateCfg, cwd), /SUBAGENT_CONFIG_ERROR.*state_dir must be an absolute path/);
+  assert.throws(() => resolveGuardStateDir({ configPath: relStateCfg }, cwd, {}, tmpDir), /SUBAGENT_CONFIG_ERROR.*state_dir must be an absolute path/);
+
+  const rootStateCfg = path.join(tmpDir, "root-state.json");
+  fs.writeFileSync(rootStateCfg, JSON.stringify({ state_dir: "/", roles: { r: { backend: "pi" } } }));
+  assert.throws(() => loadOperatorConfig(rootStateCfg, cwd), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+  assert.throws(() => resolveGuardStateDir({ configPath: rootStateCfg }, cwd, {}, tmpDir), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+
+  // Unconfigured host and valid config omitting state_dir resolve to defaultStateDir().
+  const emptyHome = path.join(tmpDir, "empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  assert.equal(resolveGuardStateDir({}, cwd, {}, emptyHome), defaultStateDir());
+
+  const defaultStateCfg = path.join(tmpDir, "default-state.json");
+  fs.writeFileSync(defaultStateCfg, JSON.stringify({ roles: { r: { backend: "pi" } } }));
+  assert.equal(resolveGuardStateDir({ configPath: defaultStateCfg }, cwd, {}, emptyHome), defaultStateDir());
+
+  // Invalid explicit config paths and unreadable/malformed/dangling default configs fail closed.
+  assert.throws(
+    () => resolveGuardStateDir({}, cwd, { SUBAGENT_GUARD_CONFIG: "./config.json" }, emptyHome),
+    /SUBAGENT_CONFIG_ERROR.*SUBAGENT_GUARD_CONFIG must be an absolute path/,
+  );
+  assert.throws(
+    () => resolveGuardStateDir({ configPath: path.join(tmpDir, "missing-config.json") }, cwd, {}, emptyHome),
+    /SUBAGENT_CONFIG_ERROR/,
+  );
+
+  const badHome = path.join(tmpDir, "bad-home");
+  const badHomeCfgDir = path.join(badHome, ".config", "subagent-guard");
+  fs.mkdirSync(badHomeCfgDir, { recursive: true });
+  fs.writeFileSync(path.join(badHomeCfgDir, "config.json"), "{not json");
+  assert.throws(() => resolveGuardStateDir({}, cwd, {}, badHome), /SUBAGENT_CONFIG_ERROR/);
+
+  const danglingHome = path.join(tmpDir, "dangling-home");
+  const danglingCfgDir = path.join(danglingHome, ".config", "subagent-guard");
+  fs.mkdirSync(danglingCfgDir, { recursive: true });
+  fs.symlinkSync(path.join(tmpDir, "does-not-exist.json"), path.join(danglingCfgDir, "config.json"));
+  assert.throws(() => resolveGuardStateDir({}, cwd, {}, danglingHome), /SUBAGENT_CONFIG_ERROR/);
+
+  // Direct guard validation also rejects relative and root state_dir values.
+  assert.match(findDurableHold(cwd, "rel/state")?.reason ?? "", /^unreadable_locks_dir/);
+  assert.match(findDurableHold(cwd, "/")?.reason ?? "", /^unreadable_locks_dir/);
+
+  // Pre-enable tool_call guard fails closed on invalid config/state_dir instead of falling back.
+  const hRelState = createHarness({ cwd, sessionId: "rel-state" });
+  subagentGuard(hRelState.pi, { configPath: relStateCfg, env: {}, homedir: emptyHome });
+  await hRelState.emit("session_start");
+  const relStateBlock = await hRelState.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(cwd, "a.txt") },
+  });
+  assert.equal(relStateBlock?.block, true);
+  assert.match(
+    relStateBlock?.reason ?? "",
+    /SUBAGENT_WRITER_ACTIVE.*cannot resolve guard state_dir.*state_dir must be an absolute path/,
+  );
+
+  const hRelEnv = createHarness({ cwd, sessionId: "rel-env" });
+  subagentGuard(hRelEnv.pi, { env: { SUBAGENT_GUARD_CONFIG: "./config.json" }, homedir: emptyHome });
+  await hRelEnv.emit("session_start");
+  const relEnvBlock = await hRelEnv.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(cwd, "a.txt") },
+  });
+  assert.equal(relEnvBlock?.block, true);
+  assert.match(relEnvBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*SUBAGENT_GUARD_CONFIG must be an absolute path/);
+
+  const hBadHome = createHarness({ cwd, sessionId: "bad-home" });
+  subagentGuard(hBadHome.pi, { env: {}, homedir: badHome });
+  await hBadHome.emit("session_start");
+  const badHomeBlock = await hBadHome.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(cwd, "a.txt") },
+  });
+  assert.equal(badHomeBlock?.block, true);
+  assert.match(badHomeBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*cannot resolve guard state_dir/);
+
+  // Unconfigured host remains allowed before subagent_enable.
+  const hUnconfigured = createHarness({ cwd, sessionId: "unconfigured" });
+  subagentGuard(hUnconfigured.pi, { env: {}, homedir: emptyHome });
+  await hUnconfigured.emit("session_start");
+  assert.equal(
+    await hUnconfigured.emit("tool_call", {
+      toolName: "edit",
+      input: { path: path.join(cwd, "a.txt") },
+    }),
+    undefined,
+  );
+
+  // Safe 0700 state and locks dirs pass with no hold.
+  const privateState = path.join(tmpDir, "private-state");
+  const privateLocks = path.join(privateState, "locks");
+  fs.mkdirSync(privateLocks, { recursive: true, mode: 0o700 });
+  fs.chmodSync(privateState, 0o700);
+  fs.chmodSync(privateLocks, 0o700);
+  assert.equal(findDurableHold(cwd, privateState), null);
+
+  // 0755 state_dir fails closed as unreadable_locks_dir.
+  const openState = path.join(tmpDir, "open-state");
+  fs.mkdirSync(path.join(openState, "locks"), { recursive: true, mode: 0o700 });
+  fs.chmodSync(openState, 0o755);
+  assert.match(findDurableHold(cwd, openState)?.reason ?? "", /^unreadable_locks_dir/);
+
+  // 0755 locks directory fails closed as unreadable_locks_dir.
+  const openLocksState = path.join(tmpDir, "open-locks-state");
+  const openLocks = path.join(openLocksState, "locks");
+  fs.mkdirSync(openLocks, { recursive: true, mode: 0o700 });
+  fs.chmodSync(openLocksState, 0o700);
+  fs.chmodSync(openLocks, 0o755);
+  assert.match(findDurableHold(cwd, openLocksState)?.reason ?? "", /^unreadable_locks_dir/);
+
+  // Symlinked state_dir and locks directory fail closed as unreadable_locks_dir.
+  const symState = path.join(tmpDir, "sym-state");
+  fs.symlinkSync(privateState, symState);
+  assert.match(findDurableHold(cwd, symState)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+  assert.match(findDurableHold(cwd, `${symState}/`)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+
+  const danglingState = path.join(tmpDir, "dangling-state");
+  fs.symlinkSync(path.join(tmpDir, "missing-state-target"), danglingState);
+  assert.match(findDurableHold(cwd, danglingState)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+  assert.match(findDurableHold(cwd, `${danglingState}/`)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+
+  const symLocksState = path.join(tmpDir, "sym-locks-state");
+  fs.mkdirSync(symLocksState, { mode: 0o700 });
+  fs.symlinkSync(privateLocks, path.join(symLocksState, "locks"));
+  assert.match(findDurableHold(cwd, symLocksState)?.reason ?? "", /^unreadable_locks_dir/);
+
+  // Trailing slashes are stripped consistently in config.js and guard.js (preserving root checks).
+  const trailingStateCfg = path.join(tmpDir, "trailing-state.json");
+  fs.writeFileSync(trailingStateCfg, JSON.stringify({ state_dir: `${privateState}/`, roles: { r: { backend: "pi" } } }));
+  assert.equal(loadOperatorConfig(trailingStateCfg, cwd).stateDir, privateState);
+  assert.equal(resolveGuardStateDir({ configPath: trailingStateCfg }, cwd, {}, emptyHome), privateState);
+
+  const multiRootStateCfg = path.join(tmpDir, "multi-root-state.json");
+  fs.writeFileSync(multiRootStateCfg, JSON.stringify({ state_dir: "///", roles: { r: { backend: "pi" } } }));
+  assert.throws(() => loadOperatorConfig(multiRootStateCfg, cwd), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+  assert.throws(() => resolveGuardStateDir({ configPath: multiRootStateCfg }, cwd, {}, emptyHome), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+  assert.match(findDurableHold(cwd, "///")?.reason ?? "", /^unreadable_locks_dir/);
+
+  for (const [label, targetState] of [
+    ["sym-slash", `${symState}/`],
+    ["dangling-slash", `${danglingState}/`],
+  ]) {
+    const cfgFile = path.join(tmpDir, `${label}.json`);
+    fs.writeFileSync(cfgFile, JSON.stringify({ state_dir: targetState, roles: { r: { backend: "pi" } } }));
+    const hLink = createHarness({ cwd, sessionId: label });
+    subagentGuard(hLink.pi, { configPath: cfgFile, env: {}, homedir: emptyHome });
+    await hLink.emit("session_start");
+    const linkBlock = await hLink.emit("tool_call", {
+      toolName: "edit",
+      input: { path: path.join(cwd, "a.txt") },
+    });
+    assert.equal(linkBlock?.block, true);
+    assert.match(linkBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*unreadable_locks_dir.*must not be a symlink/);
+  }
 });

@@ -22,7 +22,8 @@ Package layout:
 
 ## Prerequisites
 
-1. Install the `subagent-guard` binary on `PATH` (or set `SUBAGENT_GUARD_BIN`).
+1. Install the `subagent-guard` binary on `PATH` (or set `SUBAGENT_GUARD_BIN`
+   to an absolute path).
 2. Create an operator-owned JSON configuration file outside the workspace (see
    `examples/subagent-guard.json` in the repository root). The extension
    resolves config strictly from host-owned locations in this order (workspace

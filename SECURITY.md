@@ -21,10 +21,13 @@ Never send live credentials, private host names, or unsanitized logs.
   binaries, invalid workspace locks, unreadable `/proc/meminfo`, or hook
   failures deny execution instead of running degraded or unconfined.
 - **Generic hook trust model:** Configured `pre_start` and `post_exit` hooks
-  execute on the supervisor host with the supervisor account's privileges. Only
-  point hook settings at operator-reviewed executables, treat JSON on `stdin`
-  as untrusted run metadata where it derives from client input, and do not
-  accept hook paths from MCP or CLI clients.
+  must be absolute non-root paths to regular files (never relative or resolved
+  via `PATH`), and execute on the supervisor host with the supervisor account's
+  privileges. `state_dir`, `runs/`, and `locks/` must be absolute non-root,
+  non-symlink directories owned by the effective user with no group/other
+  permission bits. Only point hook settings at operator-reviewed executables,
+  treat JSON on `stdin` as untrusted run metadata where it derives from client
+  input, and do not accept hook paths from MCP or CLI clients.
 - **Process isolation limits:** `subagent-guard` is not a replacement for a VM
   or kernel hardening boundary. Processes running outside Bubblewrap under the
   same OS account can inspect or modify supervisor state.

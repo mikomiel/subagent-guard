@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -107,6 +108,13 @@ func (r *Runner) RunPostExit(ctx context.Context, ev PostExitEvent) (string, err
 }
 
 func (r *Runner) execHook(parent context.Context, name, path string, payload []byte) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) == "/" {
+		return fmt.Errorf("%w: %s path must be absolute", ErrHookFailed, name)
+	}
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s path is not a regular file", ErrHookFailed, name)
+	}
+
 	timeoutS := r.Config.TimeoutS
 	if timeoutS <= 0 {
 		timeoutS = config.DefaultHookTimeoutS
