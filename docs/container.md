@@ -16,9 +16,13 @@ workers (then its state directory needs a writable mount), so run it with
 
 ## Run it from an MCP client
 
-Mount the configuration file read-only and point `SUBAGENT_GUARD_CONFIG` at the
-path inside the container. For a read-only `scout` role, mount the workspace
-at the same path read-only:
+Mount the configuration file read-only under a system prefix such as
+`/etc/subagent-guard/` and point `SUBAGENT_GUARD_CONFIG` at the path inside the
+container. Paths under `/etc` are rejected as worker workdirs, so an MCP caller
+cannot select the configuration directory as its workspace. Do not mount the
+configuration under a selectable path such as `/config`: a caller could request
+that directory as its workdir and ask a Scout role to read the configuration.
+For a read-only `scout` role, mount the workspace at the same path read-only:
 
 ```json
 {
@@ -29,9 +33,9 @@ at the same path read-only:
         "run", "-i", "--rm",
         "--read-only", "--cap-drop=ALL",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-        "-v", "/workspace/example/subagent-guard.json:/config/subagent-guard.json:ro",
+        "-v", "/workspace/example/subagent-guard.json:/etc/subagent-guard/subagent-guard.json:ro",
         "-v", "/workspace/example/project:/workspace/example/project:ro",
-        "-e", "SUBAGENT_GUARD_CONFIG=/config/subagent-guard.json",
+        "-e", "SUBAGENT_GUARD_CONFIG=/etc/subagent-guard/subagent-guard.json",
         "-e", "EXAMPLE_API_KEY",
         "ghcr.io/mikomiel/subagent-guard:X.Y.Z",
         "mcp"
@@ -43,6 +47,13 @@ at the same path read-only:
   }
 }
 ```
+
+Set `sandbox.allowed_workdir_roots` to the mounted workspace path (for example
+`["/workspace/example/project"]`) in the role configuration so callers cannot
+select any other container directory as their workdir. With the default empty
+allowlist any otherwise safe directory is selectable; mounting the configuration
+under `/etc` keeps it outside selectable workdirs even before you narrow the
+allowlist.
 
 Replace `X.Y.Z` with a released version tag; there is no moving `latest`
 tag. Keep `-i` so the server receives MCP messages on stdin; do not add `-t`. Pass
