@@ -113,10 +113,13 @@ inside a read-only sandbox mount such as `/usr`, `/usr/local`, or
 
 - **Fail-closed Bubblewrap planner (`sandbox.go`, `gitpaths.go`)**: Requires
   Linux and a resolvable `bwrap` binary (`fallback` accepts only `"fail"`).
-  Emits `--die-with-parent --new-session --unshare-all --cap-drop ALL
-  --clearenv`, enables `--share-net` only when effective `allow_network` is
-  true, pins `PATH`/`HOME`/`TMPDIR`/`PI_CODING_AGENT_DIR`/`NODE_OPTIONS`,
-  forwards only explicitly allowlisted env vars, handles merged-`/usr`
+  Emits `--die-with-parent --new-session --unshare-all --cap-drop ALL`,
+  enables `--share-net` only when effective `allow_network` is true, launches
+  Bubblewrap with a filtered `cmd.Env` containing only fixed container defaults
+  (`PATH`, `HOME`, `TMPDIR`, `PI_CODING_AGENT_DIR`, `NODE_OPTIONS`) and
+  explicitly allowlisted env vars so allowlisted credentials stay out of `bwrap`
+  argv, pins only the non-secret fixed container values with `--setenv`,
+  handles merged-`/usr`
   symlinks, mounts `stage/` read-only and `child/` read-write, rejects unsafe
   root/system/home workdirs and `StateDir`/`stage`/`child` overlap for all
   roles, supports optional `allowed_workdir_roots`, validates `.git` pointer
