@@ -136,7 +136,10 @@ Because `scout` runs in-process without Bubblewrap, `systemd-run`, or
   messages.
 - **Session persistence**: Conversations are stored as atomic `0600` JSONL
   files capped at 8 MiB under `<runDir>/child/session.jsonl`, enabling
-  `continue` across supervisor invocations.
+  `continue` across supervisor invocations. For OpenAI-compatible thinking
+  models, `reasoning_content` is persisted in `session.jsonl` and echoed back
+  across multi-turn tool loops and `continue` runs, omitted when empty, and
+  never emitted into `message_end` output.
 - **Diagnostics**: Completed and active snapshots report
   `sandbox: {"enabled": true, "confinement": "os.Root", "readonly": true, "allow_network": true}`.
 - **Cancellation and accounting**: `Stop` and `Close` cancel the run context
