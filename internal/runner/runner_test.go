@@ -3202,6 +3202,76 @@ func TestManagerBoundedRunRetention(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("evicted_failed_post_exit_preserves_hook_error_on_wait_and_stop", func(t *testing.T) {
+		t.Parallel()
+		hookDir := t.TempDir()
+		failHook := filepath.Join(hookDir, "post-fail.sh")
+		if err := os.WriteFile(failHook, []byte("#!/bin/sh\necho post-exit-boom >&2\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		curTime := baseTime
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     1,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 168,
+				StateDir:          stateDir,
+				Hooks:             config.HooksConfig{PostExit: failHook, TimeoutS: 5},
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		first, firstErr := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if !errors.Is(firstErr, hooks.ErrHookFailed) || !first.Hooks.TeardownHeld {
+			t.Fatalf("first RunSync = (%+v, %v), want ErrHookFailed + TeardownHeld", first, firstErr)
+		}
+		second, secondErr := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if !errors.Is(secondErr, hooks.ErrHookFailed) || !second.Hooks.TeardownHeld {
+			t.Fatalf("second RunSync = (%+v, %v), want ErrHookFailed + TeardownHeld", second, secondErr)
+		}
+
+		// First run is evicted from memory (keeping RAM bounded) while retained on disk.
+		mgr.mu.Lock()
+		inMem := len(mgr.runs)
+		_, firstInMem := mgr.runs[first.RunID]
+		mgr.mu.Unlock()
+		if inMem != 1 || firstInMem {
+			t.Fatalf("mgr.runs len=%d firstInMem=%t, want len=1 and first evicted", inMem, firstInMem)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "runs", first.RunID, "meta.json")); err != nil {
+			t.Fatalf("held first run meta.json missing from disk: %v", err)
+		}
+
+		wSnap, wErr := mgr.Wait(context.Background(), first.RunID)
+		if !errors.Is(wErr, hooks.ErrHookFailed) || wSnap.State != StateFailed || wSnap.Hooks.PostExit != hooks.StatusFailed || !wSnap.Hooks.TeardownHeld {
+			t.Fatalf("Wait(evicted failed post_exit) = (%+v, %v), want ErrHookFailed + failed + StatusFailed + TeardownHeld", wSnap, wErr)
+		}
+		sSnap, sErr := mgr.Stop(first.RunID)
+		if !errors.Is(sErr, hooks.ErrHookFailed) || sSnap.State != StateFailed || sSnap.Hooks.PostExit != hooks.StatusFailed || !sSnap.Hooks.TeardownHeld {
+			t.Fatalf("Stop(evicted failed post_exit) = (%+v, %v), want ErrHookFailed + failed + StatusFailed + TeardownHeld", sSnap, sErr)
+		}
+	})
 }
 
 func FuzzStreamReducer(f *testing.F) {

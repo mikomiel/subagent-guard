@@ -1305,6 +1305,23 @@ func (m *Manager) List() ([]JobSnapshot, error) {
 	return out, nil
 }
 
+func (m *Manager) loadSettledMeta(runID string) (JobSnapshot, error) {
+	snap, err := m.loadMeta(runID)
+	if err != nil {
+		return JobSnapshot{}, err
+	}
+	if snap.State == StateRunning {
+		return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
+	}
+	if snap.Hooks.PostExit == hooks.StatusFailed {
+		if snap.Error != "" {
+			return snap, fmt.Errorf("%w: %s", hooks.ErrHookFailed, snap.Error)
+		}
+		return snap, hooks.ErrHookFailed
+	}
+	return snap, nil
+}
+
 // Wait blocks until runID finishes or ctx is cancelled.
 func (m *Manager) Wait(ctx context.Context, runID string) (JobSnapshot, error) {
 	if !runIDRE.MatchString(runID) {
@@ -1314,14 +1331,7 @@ func (m *Manager) Wait(ctx context.Context, runID string) (JobSnapshot, error) {
 	mr, ok := m.runs[runID]
 	m.mu.Unlock()
 	if !ok {
-		snap, err := m.loadMeta(runID)
-		if err != nil {
-			return JobSnapshot{}, err
-		}
-		if snap.State == StateRunning {
-			return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
-		}
-		return snap, nil
+		return m.loadSettledMeta(runID)
 	}
 	select {
 	case <-mr.done:
@@ -1340,14 +1350,7 @@ func (m *Manager) Stop(runID string) (JobSnapshot, error) {
 	mr, ok := m.runs[runID]
 	m.mu.Unlock()
 	if !ok {
-		snap, err := m.loadMeta(runID)
-		if err != nil {
-			return JobSnapshot{}, err
-		}
-		if snap.State == StateRunning {
-			return snap, fmt.Errorf("run %s is marked running on disk but has no live supervisor process: %w", runID, ErrRunNotLive)
-		}
-		return snap, nil
+		return m.loadSettledMeta(runID)
 	}
 	mr.stopRequested.Store(true)
 	mr.cancel()
