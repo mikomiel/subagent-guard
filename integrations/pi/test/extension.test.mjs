@@ -1933,7 +1933,7 @@ test("delivery controller retires pending retries on session switch and tree bra
   assert.equal(treeSent.length, 0);
 });
 
-test("rejects relative host config/binary/state paths and unsafe state/locks directories", (t) => {
+test("rejects relative host config/binary/state paths and unsafe state/locks directories", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sg-pi-hardening-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -1959,12 +1959,93 @@ test("rejects relative host config/binary/state paths and unsafe state/locks dir
   const relStateCfg = path.join(tmpDir, "rel-state.json");
   fs.writeFileSync(relStateCfg, JSON.stringify({ state_dir: "rel/state", roles: { r: { backend: "pi" } } }));
   assert.throws(() => loadOperatorConfig(relStateCfg, cwd), /SUBAGENT_CONFIG_ERROR.*state_dir must be an absolute path/);
-  assert.equal(resolveGuardStateDir({ configPath: relStateCfg }, cwd, {}, tmpDir), defaultStateDir());
+  assert.throws(() => resolveGuardStateDir({ configPath: relStateCfg }, cwd, {}, tmpDir), /SUBAGENT_CONFIG_ERROR.*state_dir must be an absolute path/);
 
   const rootStateCfg = path.join(tmpDir, "root-state.json");
   fs.writeFileSync(rootStateCfg, JSON.stringify({ state_dir: "/", roles: { r: { backend: "pi" } } }));
   assert.throws(() => loadOperatorConfig(rootStateCfg, cwd), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
-  assert.equal(resolveGuardStateDir({ configPath: rootStateCfg }, cwd, {}, tmpDir), defaultStateDir());
+  assert.throws(() => resolveGuardStateDir({ configPath: rootStateCfg }, cwd, {}, tmpDir), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+
+  // Unconfigured host and valid config omitting state_dir resolve to defaultStateDir().
+  const emptyHome = path.join(tmpDir, "empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  assert.equal(resolveGuardStateDir({}, cwd, {}, emptyHome), defaultStateDir());
+
+  const defaultStateCfg = path.join(tmpDir, "default-state.json");
+  fs.writeFileSync(defaultStateCfg, JSON.stringify({ roles: { r: { backend: "pi" } } }));
+  assert.equal(resolveGuardStateDir({ configPath: defaultStateCfg }, cwd, {}, emptyHome), defaultStateDir());
+
+  // Invalid explicit config paths and unreadable/malformed/dangling default configs fail closed.
+  assert.throws(
+    () => resolveGuardStateDir({}, cwd, { SUBAGENT_GUARD_CONFIG: "./config.json" }, emptyHome),
+    /SUBAGENT_CONFIG_ERROR.*SUBAGENT_GUARD_CONFIG must be an absolute path/,
+  );
+  assert.throws(
+    () => resolveGuardStateDir({ configPath: path.join(tmpDir, "missing-config.json") }, cwd, {}, emptyHome),
+    /SUBAGENT_CONFIG_ERROR/,
+  );
+
+  const badHome = path.join(tmpDir, "bad-home");
+  const badHomeCfgDir = path.join(badHome, ".config", "subagent-guard");
+  fs.mkdirSync(badHomeCfgDir, { recursive: true });
+  fs.writeFileSync(path.join(badHomeCfgDir, "config.json"), "{not json");
+  assert.throws(() => resolveGuardStateDir({}, cwd, {}, badHome), /SUBAGENT_CONFIG_ERROR/);
+
+  const danglingHome = path.join(tmpDir, "dangling-home");
+  const danglingCfgDir = path.join(danglingHome, ".config", "subagent-guard");
+  fs.mkdirSync(danglingCfgDir, { recursive: true });
+  fs.symlinkSync(path.join(tmpDir, "does-not-exist.json"), path.join(danglingCfgDir, "config.json"));
+  assert.throws(() => resolveGuardStateDir({}, cwd, {}, danglingHome), /SUBAGENT_CONFIG_ERROR/);
+
+  // Direct guard validation also rejects relative and root state_dir values.
+  assert.match(findDurableHold(cwd, "rel/state")?.reason ?? "", /^unreadable_locks_dir/);
+  assert.match(findDurableHold(cwd, "/")?.reason ?? "", /^unreadable_locks_dir/);
+
+  // Pre-enable tool_call guard fails closed on invalid config/state_dir instead of falling back.
+  const hRelState = createHarness({ cwd, sessionId: "rel-state" });
+  subagentGuard(hRelState.pi, { configPath: relStateCfg, env: {}, homedir: emptyHome });
+  await hRelState.emit("session_start");
+  const relStateBlock = await hRelState.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(cwd, "a.txt") },
+  });
+  assert.equal(relStateBlock?.block, true);
+  assert.match(
+    relStateBlock?.reason ?? "",
+    /SUBAGENT_WRITER_ACTIVE.*cannot resolve guard state_dir.*state_dir must be an absolute path/,
+  );
+
+  const hRelEnv = createHarness({ cwd, sessionId: "rel-env" });
+  subagentGuard(hRelEnv.pi, { env: { SUBAGENT_GUARD_CONFIG: "./config.json" }, homedir: emptyHome });
+  await hRelEnv.emit("session_start");
+  const relEnvBlock = await hRelEnv.emit("tool_call", {
+    toolName: "write",
+    input: { path: path.join(cwd, "a.txt") },
+  });
+  assert.equal(relEnvBlock?.block, true);
+  assert.match(relEnvBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*SUBAGENT_GUARD_CONFIG must be an absolute path/);
+
+  const hBadHome = createHarness({ cwd, sessionId: "bad-home" });
+  subagentGuard(hBadHome.pi, { env: {}, homedir: badHome });
+  await hBadHome.emit("session_start");
+  const badHomeBlock = await hBadHome.emit("tool_call", {
+    toolName: "edit",
+    input: { path: path.join(cwd, "a.txt") },
+  });
+  assert.equal(badHomeBlock?.block, true);
+  assert.match(badHomeBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*cannot resolve guard state_dir/);
+
+  // Unconfigured host remains allowed before subagent_enable.
+  const hUnconfigured = createHarness({ cwd, sessionId: "unconfigured" });
+  subagentGuard(hUnconfigured.pi, { env: {}, homedir: emptyHome });
+  await hUnconfigured.emit("session_start");
+  assert.equal(
+    await hUnconfigured.emit("tool_call", {
+      toolName: "edit",
+      input: { path: path.join(cwd, "a.txt") },
+    }),
+    undefined,
+  );
 
   // Safe 0700 state and locks dirs pass with no hold.
   const privateState = path.join(tmpDir, "private-state");

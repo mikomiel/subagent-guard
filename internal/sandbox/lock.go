@@ -185,14 +185,14 @@ func (l *WriterLocker) ClearHeld(stateDir, workdir string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	stateExists, err := checkExistingPrivateDir(stateDir)
+	stateExists, err := CheckExistingPrivateDir(stateDir)
 	if err != nil {
 		return err
 	}
 	if !stateExists {
 		return nil
 	}
-	locksExists, err := checkExistingPrivateDir(filepath.Join(stateDir, "locks"))
+	locksExists, err := CheckExistingPrivateDir(filepath.Join(stateDir, "locks"))
 	if err != nil {
 		return err
 	}

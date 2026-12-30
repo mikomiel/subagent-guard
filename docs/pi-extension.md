@@ -198,7 +198,10 @@ against session `cwd`.
     (enforced even across Pi restarts and before `subagent_enable` is called);
     existing `state_dir` and `locks/` directories are verified via `lstatSync`
     to be non-symlink, current-UID-owned directories with no group/other
-    permission bits, failing closed as `unreadable_locks_dir` otherwise.
+    permission bits, failing closed as `unreadable_locks_dir` otherwise. An
+    unreadable or malformed operator config, or an invalid, relative, or `"/"`
+    `state_dir`, also fails closed rather than falling back to the default
+    `state_dir`.
 - Never blocks when only read-only (`readonly: true`) subagents are active or
   when writable subagents exited with `exit_state === "proven"` and
   `teardown_held === false` and no durable `.held.json` lock remains.

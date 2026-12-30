@@ -138,11 +138,24 @@ function checkPrivateDir(dirPath, label) {
 }
 
 function listHeldMarkers(stateDir) {
-  if (typeof stateDir !== "string" || !stateDir.trim()) {
-    return { entries: [], error: null };
+  if (stateDir === null || stateDir === undefined || stateDir === "") {
+    return { locksDir: "", entries: [], error: null };
   }
-  const locksDir = path.join(stateDir, "locks");
-  const stateCheck = checkPrivateDir(stateDir, "state_dir");
+  if (typeof stateDir !== "string" || !stateDir.trim()) {
+    return { locksDir: "", entries: [], error: new Error("state_dir must be a non-empty string") };
+  }
+  if (stateDir.includes("\0")) {
+    return { locksDir: "", entries: [], error: new Error("state_dir must not contain NUL bytes") };
+  }
+  if (!path.isAbsolute(stateDir)) {
+    return { locksDir: "", entries: [], error: new Error("state_dir must be an absolute path") };
+  }
+  const normalized = path.normalize(stateDir);
+  if (normalized === path.parse(normalized).root || normalized === "/") {
+    return { locksDir: "", entries: [], error: new Error('state_dir must not be "/"') };
+  }
+  const locksDir = path.join(normalized, "locks");
+  const stateCheck = checkPrivateDir(normalized, "state_dir");
   if (stateCheck.error) {
     return { locksDir, entries: [], error: stateCheck.error };
   }
@@ -280,8 +293,16 @@ export function checkParentMutationGuard(event, ctx, getRuns, getStateDir = null
 
   const runs = typeof getRuns === "function" ? getRuns() : [];
   const blockingCandidates = runs.filter(isWriterBlocking);
-  const stateDir = typeof getStateDir === "function" ? getStateDir(ctx) : getStateDir;
-  const durableListing = listHeldMarkers(stateDir);
+  let stateDir = null;
+  let stateDirError = null;
+  try {
+    stateDir = typeof getStateDir === "function" ? getStateDir(ctx) : getStateDir;
+  } catch (err) {
+    stateDirError = err instanceof Error ? err : new Error(String(err));
+  }
+  const durableListing = stateDirError
+    ? { locksDir: "", entries: [], error: stateDirError }
+    : listHeldMarkers(stateDir);
   const hasDurableRisk = durableListing.error !== null || durableListing.entries.length > 0;
 
   if (blockingCandidates.length === 0 && !hasDurableRisk) {
@@ -321,6 +342,13 @@ export function checkParentMutationGuard(event, ctx, getRuns, getStateDir = null
       return {
         block: true,
         reason: `SUBAGENT_WRITER_ACTIVE: ${statusDesc} ${runId} (role=${blocker.role}) owns ${blocker.workdir}; wait for proven completion or resolve the workspace hold before running ${toolName}`,
+      };
+    }
+
+    if (stateDirError) {
+      return {
+        block: true,
+        reason: `SUBAGENT_WRITER_ACTIVE: cannot resolve guard state_dir (${stateDirError.message}); fix operator config or clear any durable workspace hold before running ${toolName}`,
       };
     }
 

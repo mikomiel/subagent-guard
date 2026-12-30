@@ -17,7 +17,7 @@ prerequisites without starting a worker or using the network:
 | --- | --- |
 | `config` | The JSON file exists, is within the size limit, and passes strict validation. |
 | `roles` | Lists the configured role names in sorted order. |
-| `state_dir` | The state directory, or its nearest existing parent, accepts a temporary directory probe. |
+| `state_dir` | The state directory is an absolute non-root path, any existing `state_dir`, `runs/`, or `locks/` is a non-symlink directory owned by the effective user with no group or other permission bits, and `state_dir` (or its nearest existing parent) accepts a temporary directory probe. |
 | `hooks.pre_start`, `hooks.post_exit` | Each configured hook exists, is a regular file, and is executable. |
 | `sandbox.read_only_binds` | Each configured bind path exists. |
 | `sandbox.allowed_workdir_roots` | Each configured root exists and is a directory. |

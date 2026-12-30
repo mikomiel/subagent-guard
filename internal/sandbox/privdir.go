@@ -31,7 +31,10 @@ func EnsurePrivateDir(dir string) error {
 	return verifyPrivateDir(cleaned)
 }
 
-func checkExistingPrivateDir(dir string) (exists bool, err error) {
+// CheckExistingPrivateDir validates dir path syntax and, when dir already
+// exists, ensures it is a non-symlink directory owned by the effective user
+// (on Unix) with no group or other permission bits.
+func CheckExistingPrivateDir(dir string) (exists bool, err error) {
 	cleaned, err := cleanPrivateDirPath(dir)
 	if err != nil {
 		return false, err

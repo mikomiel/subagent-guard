@@ -16,6 +16,7 @@ import (
 
 	"github.com/mikomiel/subagent-guard/internal/config"
 	"github.com/mikomiel/subagent-guard/internal/memguard"
+	"github.com/mikomiel/subagent-guard/internal/sandbox"
 )
 
 const (
@@ -59,9 +60,10 @@ type Options struct {
 	LookPath      func(string) (string, error)
 	Stat          func(string) (os.FileInfo, error)
 	ReadMeminfo   func() ([]byte, error)
-	RunCommand    func(ctx context.Context, name string, args ...string) ([]byte, error)
-	ProbeWritable func(string) error
-	LookupEnv     func(string) (string, bool)
+	RunCommand      func(ctx context.Context, name string, args ...string) ([]byte, error)
+	CheckPrivateDir func(string) (bool, error)
+	ProbeWritable   func(string) error
+	LookupEnv       func(string) (string, bool)
 }
 
 type runner struct {
@@ -92,6 +94,9 @@ func Run(ctx context.Context, opts Options) Report {
 	}
 	if opts.RunCommand == nil {
 		opts.RunCommand = defaultRunCommand
+	}
+	if opts.CheckPrivateDir == nil {
+		opts.CheckPrivateDir = sandbox.CheckExistingPrivateDir
 	}
 	if opts.ProbeWritable == nil {
 		opts.ProbeWritable = defaultProbeWritable
@@ -155,6 +160,20 @@ func (r *runner) add(name string, required, ok bool, detail string) {
 
 func (r *runner) checkStateDir() {
 	stateDir := r.opts.Config.EffectiveStateDir()
+	exists, err := r.opts.CheckPrivateDir(stateDir)
+	if err != nil {
+		r.add("state_dir", true, false, fmt.Sprintf("%s: %v", stateDir, err))
+		return
+	}
+	if exists {
+		for _, sub := range []string{"runs", "locks"} {
+			subDir := filepath.Join(stateDir, sub)
+			if _, serr := r.opts.CheckPrivateDir(subDir); serr != nil {
+				r.add("state_dir", true, false, fmt.Sprintf("%s: %v", subDir, serr))
+				return
+			}
+		}
+	}
 	if err := r.opts.ProbeWritable(stateDir); err != nil {
 		r.add("state_dir", true, false, fmt.Sprintf("%s: %v", stateDir, err))
 		return
