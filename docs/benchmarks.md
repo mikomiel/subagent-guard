@@ -33,15 +33,13 @@ Memory admission uses `MemAvailable` from `/proc/meminfo` and each role's
 
 ## Measure without external services
 
-The offline tests exercise the scout loop and stream reducer without a remote
-provider:
+The existing offline tests exercise the scout loop, stream reducer, locking,
+and hooks against local stubs without a remote provider:
 
 ```sh
-go test -run TestScoutDemoEndToEnd -v ./internal/runner
+go test -run 'TestManagerScoutBackendLifecycleAndPolicies|TestStreamReducerMultiMiBAndOversizedLine' -v ./internal/runner
+go test -run TestScoutOpenAIMultiTurnAndSessionContinue -v ./internal/scout
 ```
-
-For a full supervisor demo without a model provider, see
-[Quickstart](quickstart.md).
 
 ## Reporting benchmark changes
 

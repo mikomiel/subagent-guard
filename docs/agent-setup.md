@@ -5,9 +5,9 @@ run local commands. The prompts are written for a pinned release tag so the
 agent reads documentation and examples that match a version. Replace the tag
 with the release you want (for example `v0.3.1`) and the paths with your own.
 
-The prompts tell the agent to ask before changing global configuration or using
-`sudo`, never to ask you to paste credentials into chat, and never to weaken
-sandbox or TLS settings.
+Each prompt tells the agent to ask before using `sudo` or changing global
+configuration, never to ask you to paste credentials into chat, and never to
+disable TLS verification or weaken sandbox settings.
 
 ## Read-only scout setup
 
@@ -43,6 +43,8 @@ Then:
   my client. Do not edit global client configuration without asking.
 - Run a short read-only scout prompt only if I confirm the API endpoint is
   reachable and I am ready for a request.
+- Ask me before using sudo or editing global configuration, and never disable
+  TLS verification or weaken sandbox settings.
 ```
 
 ## Confined writer setup with Bubblewrap
@@ -78,6 +80,8 @@ Then:
   documented JSON event on stdin, fails closed, and never logs secrets.
 - Show the first run command and explain how to read `supervisor_evidence`
   (exit_state, changed_paths, hooks) rather than trusting worker prose.
+- Ask me before using sudo or editing global configuration, and never disable
+  TLS verification or weaken sandbox settings.
 ```
 
 ## MCP client and Claude Code plugin setup
@@ -98,7 +102,9 @@ plugin route from docs/claude-code-plugin.md as an alternative. Remind me that
 the server is stdio-only, that configuration cannot be overridden over MCP,
 that hooks and sandboxed workers run with my account's privileges, and that
 provider environment variables must be present in the environment that starts
-the client. Never ask me to paste API keys into chat.
+the client. Never ask me to paste API keys into chat. Ask me before using
+sudo or editing global configuration, and never disable TLS verification or
+weaken sandbox settings.
 ```
 
 ## Related documents

@@ -42,7 +42,7 @@ confinement, lifecycle hooks, and a stdio MCP server.
 | --- | --- | --- |
 | Shell `&` / `nohup` | Starts a process in the background. | No memory admission, no process-group proof of exit, no writer lock, no bounded output summary, no MCP envelope. |
 | Harness-native subagents | Convenient delegation inside one coding-agent harness. | Ties runs to the parent session; no shared operator policy across harnesses, no supervisor-observed exit proof or durable writer hold. |
-| `systemd-run --scope` | cgroup memory limits and process isolation. | No Bubblewrap filesystem allowlist, no per-run writer lock, no NDJSON reduction, no MCP server. (`cgroup_memory_max` adds this wrapper on top of the supervisor when enabled.) |
+| `systemd-run --scope` | cgroup memory limits and process isolation. | No Bubblewrap filesystem allowlist, no per-run writer lock, no NDJSON reduction, no MCP server. (`cgroup_memory_max` wraps the worker command, outside Bubblewrap when both are enabled, with `systemd-run --user --scope` and `MemoryMax`.) |
 | Container or VM | Strong isolation boundary. | Still needs an in-container supervisor for admission, process-group cleanup, hooks, and bounded result summaries; inside a typical container Bubblewrap also needs unprivileged user namespaces. |
 | `subagent-guard` | Low-memory supervisor with admission guards, proven exits, optional Bubblewrap confinement, hooks, locking, and MCP/Pi integrations. | Not a VM/kernel boundary, not a distributed scheduler, not a secret broker. |
 
