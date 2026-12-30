@@ -54,6 +54,7 @@ subagent-guard --help
 
 ## Documentation and policies
 
+- [Preflight and diagnostics](docs/preflight.md) — offline `check`, live `doctor`, and `status --all` diagnostics.
 - [Configuration reference](docs/configuration.md) — every config field, default, and validation rule.
 - [CLI reference](docs/cli.md) — subcommands, JSON output, and exit codes.
 - [Troubleshooting](docs/troubleshooting.md) — Bubblewrap, memory, lock, hook, and MCP failures.
