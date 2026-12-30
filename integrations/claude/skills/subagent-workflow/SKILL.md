@@ -18,17 +18,23 @@ config path, executable, or hook through tool arguments.
 2. Give each run a clear `role`, an explicit `workdir`, and a bounded prompt.
    A `command` role runs its fixed operator-configured command and does not
    receive the prompt; use prompt-based delegation with `pi` and `scout` roles.
-3. Read-only roles (`readonly: true`, including `backend: "scout"`) can run in
-   parallel against the same workdir. Give concurrent writable roles disjoint
-   workdirs; overlapping writable runs on the same workspace are refused.
-4. Start runs with `subagent_spawn` and inspect the returned envelope. Then use
+3. Treat `readonly: true` as intent, not enforced confinement. For `pi` and
+   `command`, omitting `sandbox` disables Bubblewrap and the writer lock even
+   when `readonly` is true. Run readonly roles in parallel against the same
+   workdir only for `backend: "scout"` (enforced `os.Root` confinement) or
+   when the operator confirms the role is sandboxed and readonly; otherwise
+   isolate runs into disjoint workdirs or run them serially.
+4. Give concurrent writable roles disjoint workdirs. The writer lock excludes
+   identical canonical workdirs only, not overlapping ancestor and descendant
+   trees, so the supervisor does not enforce tree exclusion.
+5. Start runs with `subagent_spawn` and inspect the returned envelope. Then use
    `subagent_wait` with `run_ids` and a bounded `timeout_ms` (for example
    `60000`) instead of polling `subagent_status` in a loop. `mode` defaults to
    `any`; when some runs are already terminal, wait only on the remaining
    active run IDs or pass `mode: "all"`. A wait timeout leaves runs active;
    call `subagent_wait` again if more time is needed. A worker execution
    timeout instead settles the run as failed.
-5. Use `subagent_stop` for a runaway or obsolete run. Stopping is explicit
+6. Use `subagent_stop` for a runaway or obsolete run. Stopping is explicit
    cancellation; a timeout settles the run as failed, not stopped.
 
 ## Trust supervisor evidence over worker prose
@@ -45,8 +51,11 @@ Every envelope separates two sections:
 Verify completion from `supervisor_evidence`:
 
 - Accept changes only when `state` is `completed` and `exit_state` is `proven`.
-- While `state` is `running`, the run is still active: inspect or stop it, and
-  do not treat its initial `exit_state` as a final result.
+- While `state` is `running` and wait or stop accepts the run, it is still
+  active: inspect or stop it, and do not treat its initial `exit_state` as a
+  final result. A persisted `running` snapshot that returns a not-live error
+  (`ErrRunNotLive`) after a supervisor interruption is not proof that a worker
+  is still active or supervised; report it to the operator.
 - A terminal readonly run (including `scout`) takes no writer lock and leaves
   no durable writer hold.
 - A terminal writable run with `exit_state` not `proven` leaves a durable
