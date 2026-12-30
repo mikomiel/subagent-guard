@@ -28,7 +28,6 @@ at the same path read-only:
       "args": [
         "run", "-i", "--rm",
         "--read-only", "--cap-drop=ALL",
-        "--network", "none",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
         "-v", "/workspace/example/subagent-guard.json:/config/subagent-guard.json:ro",
         "-v", "/workspace/example/project:/workspace/example/project:ro",
@@ -47,7 +46,11 @@ at the same path read-only:
 Replace `X.Y.Z` with a released version tag; there is no moving `latest`
 tag. Keep `-i` so the server receives MCP messages on stdin; do not add `-t`. Pass
 provider keys by variable name (`-e NAME`) rather than `-e NAME=value`, which
-would expose the value in the process list.
+would expose the value in the process list. Do not add `--network none` for a
+`scout` role that must reach its configured `base_url`; apply an egress policy
+appropriate to that endpoint instead. Use `--network none` only when no
+configured role needs network access (for example a local endpoint that does
+not leave the container, or roles that do not use HTTP).
 
 ## What works inside the image
 
@@ -75,8 +78,11 @@ docker buildx imagetools inspect ghcr.io/mikomiel/subagent-guard:X.Y.Z \
   --format '{{.Manifest.Digest}}'
 ```
 
+That prints the full digest with the `sha256:` prefix. Use it as `<digest>` in
+the next command, without adding a second `sha256:` prefix.
+
 ```sh
-gh attestation verify oci://ghcr.io/mikomiel/subagent-guard:X.Y.Z@sha256:<digest> \
+gh attestation verify oci://ghcr.io/mikomiel/subagent-guard:X.Y.Z@<digest> \
   --repo mikomiel/subagent-guard \
   --bundle-from-oci \
   --signer-workflow mikomiel/subagent-guard/.github/workflows/release.yml \
