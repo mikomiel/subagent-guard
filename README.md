@@ -62,6 +62,7 @@ subagent-guard --help
 
 ## Documentation and policies
 
+- [Preflight and diagnostics](docs/preflight.md) — offline `check`, live `doctor`, and `status --all` diagnostics.
 - [Container image](docs/container.md) — hardened image, attestation verification, and MCP registry entry.
 - [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
 - [Pure-Go scout backend](docs/scout.md) — optional `backend: "scout"` read-only Go runner, `os.Root` confinement, HTTP hardening, and benchmark.

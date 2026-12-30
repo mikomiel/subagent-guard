@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mikomiel/subagent-guard/internal/buildinfo"
+	"github.com/mikomiel/subagent-guard/internal/preflight"
 	"github.com/mikomiel/subagent-guard/internal/runner"
 	"github.com/mikomiel/subagent-guard/internal/sandbox"
 )
@@ -112,6 +113,24 @@ func TestRun(t *testing.T) {
 		{
 			name:       "unlock missing required flags",
 			args:       []string{"unlock"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "check missing config",
+			args:       []string{"check"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "doctor missing config",
+			args:       []string{"doctor"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "status missing config",
+			args:       []string{"status", "--all"},
 			wantCode:   2,
 			wantErrOut: true,
 		},
@@ -372,5 +391,135 @@ func TestUnlockAndMCPCLI(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("runMCPWithTransport() error = %v", err)
+	}
+}
+
+func TestCheckDoctorAndStatusAllCLI(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("doctor requires Linux /proc/meminfo")
+	}
+	t.Parallel()
+
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hookPath := filepath.Join(tmp, "pre-start.sh")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfgJSON := fmt.Sprintf(`{
+		"max_concurrent": 1,
+		"min_available_mb": 64,
+		"state_dir": %q,
+		"hooks": {"pre_start": %q, "timeout_s": 5},
+		"roles": {
+			"echo": {
+				"backend": "command",
+				"command": ["/bin/sh", "-c", "echo '{''type'':''message_end'',''message'':{''role'':''assistant'',''content'':''ok''}}'"],
+				"readonly": true,
+				"max_heap_mb": 64,
+				"timeout_s": 10
+			}
+		}
+	}`, stateDir, hookPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"check", "--config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("check = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var checkReport preflight.Report
+	if err := json.Unmarshal(out.Bytes(), &checkReport); err != nil {
+		t.Fatalf("unmarshal check report: %v", err)
+	}
+	if !checkReport.OK || checkReport.Mode != preflight.ModeCheck {
+		t.Fatalf("unexpected check report: %+v", checkReport)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("check wrote stderr: %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"doctor", "--config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("doctor = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var doctorReport preflight.Report
+	if err := json.Unmarshal(out.Bytes(), &doctorReport); err != nil {
+		t.Fatalf("unmarshal doctor report: %v", err)
+	}
+	if !doctorReport.OK || doctorReport.Mode != preflight.ModeDoctor {
+		t.Fatalf("unexpected doctor report: %+v", doctorReport)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"run", "--config", cfgPath, "--role", "echo", "--workdir", workDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("run = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"status", "--config", cfgPath, "--all"}, &out, &errBuf); code != 0 {
+		t.Fatalf("status --all = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var list statusListOutput
+	if err := json.Unmarshal(out.Bytes(), &list); err != nil {
+		t.Fatalf("unmarshal status list: %v (out=%q)", err, out.String())
+	}
+	if len(list.Runs) != 1 || list.Runs[0].State != runner.StateCompleted {
+		t.Fatalf("unexpected runs: %+v", list.Runs)
+	}
+	if len(list.Roles) != 1 || list.Roles[0].Name != "echo" || list.Roles[0].Tools == nil {
+		t.Fatalf("unexpected roles: %+v", list.Roles)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"status", "--config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("status without --run-id = %d stderr=%q", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"status", "--config", cfgPath, "--run-id", list.Runs[0].RunID, "--all"}, &out, &errBuf); code != 2 {
+		t.Fatalf("status with --run-id and --all = %d, want 2", code)
+	}
+
+	missingHookCfg := filepath.Join(tmp, "missing-hook.json")
+	if err := os.WriteFile(missingHookCfg, []byte(fmt.Sprintf(`{
+		"min_available_mb": 64,
+		"state_dir": %q,
+		"hooks": {"pre_start": %q},
+		"roles": {"echo": {"backend": "command", "command": ["/bin/sh", "-c", "true"], "max_heap_mb": 64}}
+	}`, stateDir, filepath.Join(tmp, "absent-hook"))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"check", "--config", missingHookCfg}, &out, &errBuf); code != 1 {
+		t.Fatalf("check missing hook = %d, want 1 (stdout=%q stderr=%q)", code, out.String(), errBuf.String())
+	}
+	var failed preflight.Report
+	if err := json.Unmarshal(out.Bytes(), &failed); err != nil {
+		t.Fatalf("unmarshal failed check report: %v", err)
+	}
+	if failed.OK {
+		t.Fatalf("failed report marked OK: %+v", failed)
+	}
+	found := false
+	for _, c := range failed.Checks {
+		if c.Name == "hooks.pre_start" && !c.OK {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing hooks.pre_start failure: %+v", failed.Checks)
 	}
 }
