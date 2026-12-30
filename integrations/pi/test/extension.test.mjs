@@ -2072,10 +2072,45 @@ test("rejects relative host config/binary/state paths and unsafe state/locks dir
   // Symlinked state_dir and locks directory fail closed as unreadable_locks_dir.
   const symState = path.join(tmpDir, "sym-state");
   fs.symlinkSync(privateState, symState);
-  assert.match(findDurableHold(cwd, symState)?.reason ?? "", /^unreadable_locks_dir/);
+  assert.match(findDurableHold(cwd, symState)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+  assert.match(findDurableHold(cwd, `${symState}/`)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+
+  const danglingState = path.join(tmpDir, "dangling-state");
+  fs.symlinkSync(path.join(tmpDir, "missing-state-target"), danglingState);
+  assert.match(findDurableHold(cwd, danglingState)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
+  assert.match(findDurableHold(cwd, `${danglingState}/`)?.reason ?? "", /^unreadable_locks_dir.*must not be a symlink/);
 
   const symLocksState = path.join(tmpDir, "sym-locks-state");
   fs.mkdirSync(symLocksState, { mode: 0o700 });
   fs.symlinkSync(privateLocks, path.join(symLocksState, "locks"));
   assert.match(findDurableHold(cwd, symLocksState)?.reason ?? "", /^unreadable_locks_dir/);
+
+  // Trailing slashes are stripped consistently in config.js and guard.js (preserving root checks).
+  const trailingStateCfg = path.join(tmpDir, "trailing-state.json");
+  fs.writeFileSync(trailingStateCfg, JSON.stringify({ state_dir: `${privateState}/`, roles: { r: { backend: "pi" } } }));
+  assert.equal(loadOperatorConfig(trailingStateCfg, cwd).stateDir, privateState);
+  assert.equal(resolveGuardStateDir({ configPath: trailingStateCfg }, cwd, {}, emptyHome), privateState);
+
+  const multiRootStateCfg = path.join(tmpDir, "multi-root-state.json");
+  fs.writeFileSync(multiRootStateCfg, JSON.stringify({ state_dir: "///", roles: { r: { backend: "pi" } } }));
+  assert.throws(() => loadOperatorConfig(multiRootStateCfg, cwd), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+  assert.throws(() => resolveGuardStateDir({ configPath: multiRootStateCfg }, cwd, {}, emptyHome), /SUBAGENT_CONFIG_ERROR.*state_dir must not be "\/"/);
+  assert.match(findDurableHold(cwd, "///")?.reason ?? "", /^unreadable_locks_dir/);
+
+  for (const [label, targetState] of [
+    ["sym-slash", `${symState}/`],
+    ["dangling-slash", `${danglingState}/`],
+  ]) {
+    const cfgFile = path.join(tmpDir, `${label}.json`);
+    fs.writeFileSync(cfgFile, JSON.stringify({ state_dir: targetState, roles: { r: { backend: "pi" } } }));
+    const hLink = createHarness({ cwd, sessionId: label });
+    subagentGuard(hLink.pi, { configPath: cfgFile, env: {}, homedir: emptyHome });
+    await hLink.emit("session_start");
+    const linkBlock = await hLink.emit("tool_call", {
+      toolName: "edit",
+      input: { path: path.join(cwd, "a.txt") },
+    });
+    assert.equal(linkBlock?.block, true);
+    assert.match(linkBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*unreadable_locks_dir.*must not be a symlink/);
+  }
 });

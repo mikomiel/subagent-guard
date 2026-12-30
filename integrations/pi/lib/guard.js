@@ -109,10 +109,21 @@ function ancestorHashes(canonicalPath) {
   return hashes;
 }
 
+function stripTrailingSeparators(dirPath) {
+  const normalized = path.normalize(dirPath);
+  const root = path.parse(normalized).root;
+  let trimmed = normalized;
+  while (trimmed.length > root.length && (trimmed.endsWith(path.sep) || trimmed.endsWith("/"))) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return trimmed;
+}
+
 function checkPrivateDir(dirPath, label) {
+  const targetPath = stripTrailingSeparators(dirPath);
   let stat;
   try {
-    stat = fs.lstatSync(dirPath);
+    stat = fs.lstatSync(targetPath);
   } catch (err) {
     if (err?.code === "ENOENT") {
       return { exists: false, error: null };
@@ -150,7 +161,7 @@ function listHeldMarkers(stateDir) {
   if (!path.isAbsolute(stateDir)) {
     return { locksDir: "", entries: [], error: new Error("state_dir must be an absolute path") };
   }
-  const normalized = path.normalize(stateDir);
+  const normalized = stripTrailingSeparators(stateDir);
   if (normalized === path.parse(normalized).root || normalized === "/") {
     return { locksDir: "", entries: [], error: new Error('state_dir must not be "/"') };
   }

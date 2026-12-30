@@ -57,9 +57,9 @@ type Options struct {
 	GOARCH string
 	Env    []string
 
-	LookPath      func(string) (string, error)
-	Stat          func(string) (os.FileInfo, error)
-	ReadMeminfo   func() ([]byte, error)
+	LookPath        func(string) (string, error)
+	Stat            func(string) (os.FileInfo, error)
+	ReadMeminfo     func() ([]byte, error)
 	RunCommand      func(ctx context.Context, name string, args ...string) ([]byte, error)
 	CheckPrivateDir func(string) (bool, error)
 	ProbeWritable   func(string) error

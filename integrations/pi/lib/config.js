@@ -47,6 +47,16 @@ function assertNoNul(label, value) {
   }
 }
 
+function normalizeAbsPath(rawPath) {
+  const normalized = path.normalize(rawPath);
+  const root = path.parse(normalized).root;
+  let trimmed = normalized;
+  while (trimmed.length > root.length && (trimmed.endsWith(path.sep) || trimmed.endsWith("/"))) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return trimmed;
+}
+
 export function defaultStateDir() {
   const uid = typeof process.getuid === "function" ? process.getuid() : 0;
   return path.join(os.tmpdir(), `subagent-guard-${uid}`);
@@ -81,7 +91,7 @@ export function resolveConfigPath(options = {}, _cwd = process.cwd(), env = proc
     if (!path.isAbsolute(explicitOption)) {
       throw new Error("SUBAGENT_CONFIG_ERROR: configPath must be an absolute path");
     }
-    return path.normalize(explicitOption);
+    return normalizeAbsPath(explicitOption);
   }
 
   const explicitEnv = trimNonEmpty(env?.SUBAGENT_GUARD_CONFIG);
@@ -90,7 +100,7 @@ export function resolveConfigPath(options = {}, _cwd = process.cwd(), env = proc
     if (!path.isAbsolute(explicitEnv)) {
       throw new Error("SUBAGENT_CONFIG_ERROR: SUBAGENT_GUARD_CONFIG must be an absolute path");
     }
-    return path.normalize(explicitEnv);
+    return normalizeAbsPath(explicitEnv);
   }
 
   const userConfig = path.join(homedir, ".config", "subagent-guard", "config.json");
@@ -149,7 +159,7 @@ function parseConfiguredStateDir(parsed) {
   if (!path.isAbsolute(parsed.state_dir)) {
     throw new Error("SUBAGENT_CONFIG_ERROR: state_dir must be an absolute path");
   }
-  const normalized = path.normalize(parsed.state_dir);
+  const normalized = normalizeAbsPath(parsed.state_dir);
   if (normalized === path.parse(normalized).root || normalized === "/") {
     throw new Error('SUBAGENT_CONFIG_ERROR: state_dir must not be "/"');
   }
