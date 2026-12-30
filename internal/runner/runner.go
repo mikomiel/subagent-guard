@@ -231,6 +231,7 @@ type Manager struct {
 	mu              sync.Mutex
 	pruneMu         sync.Mutex
 	runs            map[string]*managedRun
+	pinnedRuns      map[string]int
 	pendingSlots    int
 	pendingReserved int
 	wg              sync.WaitGroup
@@ -279,6 +280,10 @@ func NewManager(opts Options) (*Manager, error) {
 		now = time.Now
 	}
 	stateDir := cfg.EffectiveStateDir()
+	if strings.TrimSpace(stateDir) == "" || strings.ContainsRune(stateDir, '\x00') || !filepath.IsAbs(stateDir) || filepath.Clean(stateDir) == "/" {
+		return nil, fmt.Errorf("state_dir %q must be an absolute non-root path", stateDir)
+	}
+	stateDir = filepath.Clean(stateDir)
 	grace := time.Duration(cfg.GracePeriodMS) * time.Millisecond
 	return &Manager{
 		cfg:        cfg,
@@ -290,6 +295,7 @@ func NewManager(opts Options) (*Manager, error) {
 		opts:       opts,
 		now:        now,
 		runs:       make(map[string]*managedRun),
+		pinnedRuns: make(map[string]int),
 	}, nil
 }
 
@@ -320,6 +326,8 @@ func (m *Manager) Continue(ctx context.Context, req ContinueRequest) (JobSnapsho
 	if !runIDRE.MatchString(req.ParentRunID) {
 		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, req.ParentRunID)
 	}
+	m.pinRun(req.ParentRunID)
+	defer m.unpinRun(req.ParentRunID)
 	parent, err := m.Status(req.ParentRunID)
 	if err != nil {
 		return JobSnapshot{}, err
@@ -393,10 +401,10 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 		return JobSnapshot{}, err
 	}
 	runDir := filepath.Join(m.stateDir, "runs", runID)
-	if err := ensurePrivateDir(m.stateDir); err != nil {
+	if err := sandbox.EnsurePrivateDir(m.stateDir); err != nil {
 		return JobSnapshot{}, err
 	}
-	if err := ensurePrivateDir(filepath.Join(m.stateDir, "runs")); err != nil {
+	if err := sandbox.EnsurePrivateDir(filepath.Join(m.stateDir, "runs")); err != nil {
 		return JobSnapshot{}, err
 	}
 	if err := os.Mkdir(runDir, 0o700); err != nil {
@@ -917,10 +925,32 @@ func (m *Manager) pruneInMemoryRunsLocked() {
 	}
 }
 
+func (m *Manager) pinRun(id string) {
+	m.pruneMu.Lock()
+	m.mu.Lock()
+	m.pinnedRuns[id]++
+	m.mu.Unlock()
+	m.pruneMu.Unlock()
+}
+
+func (m *Manager) unpinRun(id string) {
+	m.mu.Lock()
+	if m.pinnedRuns[id] <= 1 {
+		delete(m.pinnedRuns, id)
+	} else {
+		m.pinnedRuns[id]--
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) pruneDiskRuns() {
 	m.pruneMu.Lock()
 	defer m.pruneMu.Unlock()
 
+	stateExists, err := sandbox.CheckExistingPrivateDir(m.stateDir)
+	if err != nil || !stateExists {
+		return
+	}
 	protected, err := readHeldRunIDs(m.stateDir)
 	if err != nil {
 		return
@@ -934,9 +964,16 @@ func (m *Manager) pruneDiskRuns() {
 			protected[id] = true
 		}
 	}
+	for id := range m.pinnedRuns {
+		protected[id] = true
+	}
 	m.mu.Unlock()
 
 	runsDir := filepath.Join(m.stateDir, "runs")
+	runsExists, err := sandbox.CheckExistingPrivateDir(runsDir)
+	if err != nil || !runsExists {
+		return
+	}
 	entries, err := os.ReadDir(runsDir)
 	if err != nil {
 		return
@@ -1011,6 +1048,13 @@ func (m *Manager) pruneDiskRuns() {
 
 func readHeldRunIDs(stateDir string) (map[string]bool, error) {
 	locksDir := filepath.Join(stateDir, "locks")
+	locksExists, err := sandbox.CheckExistingPrivateDir(locksDir)
+	if err != nil {
+		return nil, err
+	}
+	if !locksExists {
+		return map[string]bool{}, nil
+	}
 	entries, err := os.ReadDir(locksDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1490,13 +1534,6 @@ func copySessionFile(src, dst string) (err error) {
 
 	if _, err := io.Copy(out, io.LimitReader(in, maxSessionBytes+1)); err != nil {
 		return fmt.Errorf("copy session: %w", err)
-	}
-	return nil
-}
-
-func ensurePrivateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create state directory: %w", err)
 	}
 	return nil
 }

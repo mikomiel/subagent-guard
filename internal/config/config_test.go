@@ -336,6 +336,16 @@ func TestParseRejections(t *testing.T) {
 			want: "whitespace",
 		},
 		{
+			name: "relative state_dir rejected",
+			raw:  `{"state_dir":"rel/state","roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "root state_dir rejected",
+			raw:  `{"state_dir":"/","roles":{"a":{"backend":"pi"}}}`,
+			want: `must not be "/"`,
+		},
+		{
 			name: "null sandbox",
 			raw:  `{"sandbox":null,"roles":{"a":{"backend":"pi"}}}`,
 			want: "sandbox must not be null",
@@ -469,6 +479,26 @@ func TestParseRejections(t *testing.T) {
 			name: "hooks pre_start whitespace only",
 			raw:  `{"hooks":{"pre_start":"   "},"roles":{"a":{"backend":"pi"}}}`,
 			want: "whitespace",
+		},
+		{
+			name: "hooks pre_start relative rejected",
+			raw:  `{"hooks":{"pre_start":"./pre.sh"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "hooks pre_start bare name rejected",
+			raw:  `{"hooks":{"pre_start":"pre.sh"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "hooks post_exit relative rejected",
+			raw:  `{"hooks":{"post_exit":"hooks/post.sh"},"roles":{"a":{"backend":"pi"}}}`,
+			want: "must be an absolute path",
+		},
+		{
+			name: "hooks post_exit root rejected",
+			raw:  `{"hooks":{"post_exit":"/"},"roles":{"a":{"backend":"pi"}}}`,
+			want: `must not be "/"`,
 		},
 	}
 

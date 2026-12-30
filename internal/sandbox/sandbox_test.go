@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -403,7 +404,7 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	}
 
 	// Single-writer exclusion, symlink alias, concurrent scouts, and Hold().
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	realWork := filepath.Join(t.TempDir(), "real")
 	if err := os.Mkdir(realWork, 0o700); err != nil {
 		t.Fatal(err)
@@ -488,6 +489,142 @@ func TestStageRoleConfigAndWriterLocker(t *testing.T) {
 	}
 	if !reflect.DeepEqual(GitPaths{}.ExternalROPaths(realWork), []string{}) {
 		t.Fatal("expected empty external RO paths")
+	}
+}
+
+func TestEnsurePrivateDirAndLockHardening(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission test")
+	}
+	t.Parallel()
+
+	base := t.TempDir()
+	// Relative and root paths rejected.
+	for _, bad := range []string{"", "   ", "rel/state", "/", filepath.Join(base, "bad\x00dir")} {
+		if err := EnsurePrivateDir(bad); err == nil {
+			t.Fatalf("EnsurePrivateDir(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Missing nested directory is created with 0700.
+	created := filepath.Join(base, "nested", "state")
+	if err := EnsurePrivateDir(created); err != nil {
+		t.Fatalf("EnsurePrivateDir(created) error = %v", err)
+	}
+	if info, err := os.Lstat(created); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("created mode = %v err=%v, want 0700", info.Mode().Perm(), err)
+	}
+
+	// Pre-existing 0755 directory is rejected rather than chmodded.
+	openDir := filepath.Join(base, "open-dir")
+	if err := os.Mkdir(openDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(openDir); err == nil || !strings.Contains(err.Error(), "unsafe permissions") {
+		t.Fatalf("EnsurePrivateDir(0755) err = %v, want unsafe permissions error", err)
+	}
+
+	// Symlink directory is rejected without following.
+	linkDir := filepath.Join(base, "link-dir")
+	if err := os.Symlink(created, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(linkDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("EnsurePrivateDir(symlink) err = %v, want symlink error", err)
+	}
+
+	// Regular file at target is rejected.
+	regFile := filepath.Join(base, "not-a-dir")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(regFile); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("EnsurePrivateDir(file) err = %v, want not a directory error", err)
+	}
+
+	// WriterLocker rejects symlinked locks dir, 0755 locks dir, and symlinked lock/held files.
+	work := filepath.Join(base, "work")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	locker := NewWriterLocker()
+	defer func() { _ = locker.Close() }()
+
+	if _, err := locker.Acquire(openDir, work, false); err == nil {
+		t.Fatal("Acquire with 0755 state_dir succeeded, want error")
+	}
+
+	openLocksState := filepath.Join(base, "open-locks-state")
+	if err := os.Mkdir(openLocksState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	openLocksDir := filepath.Join(openLocksState, "locks")
+	if err := os.Mkdir(openLocksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openLocksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Acquire(openLocksState, work, false); err == nil {
+		t.Fatal("Acquire with 0755 locks dir succeeded, want error")
+	}
+
+	symState := filepath.Join(base, "sym-locks-state")
+	if err := os.Mkdir(symState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(created, filepath.Join(symState, "locks")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Acquire(symState, work, false); err == nil {
+		t.Fatal("Acquire with symlinked locks dir succeeded, want error")
+	}
+	if err := locker.ClearHeld(symState, work); err == nil {
+		t.Fatal("ClearHeld with symlinked locks dir succeeded, want error")
+	}
+
+	fileSymState := filepath.Join(base, "file-sym-state")
+	if err := EnsurePrivateDir(fileSymState); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(filepath.Join(fileSymState, "locks")); err != nil {
+		t.Fatal(err)
+	}
+	canonWork, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath, heldPath := lockPaths(fileSymState, filepath.Clean(canonWork))
+	decoy := filepath.Join(base, "decoy")
+	if err := os.WriteFile(decoy, []byte(`{"run_id":"decoy"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, heldPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Acquire(fileSymState, work, false); err == nil || !strings.Contains(err.Error(), "invalid held lock marker") {
+		t.Fatalf("Acquire with symlinked held marker err = %v, want invalid held lock marker", err)
+	}
+	if err := locker.ClearHeld(fileSymState, work); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ClearHeld with symlinked held marker err = %v, want symlink error", err)
+	}
+	if err := os.Remove(heldPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Acquire(fileSymState, work, false); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Acquire with symlinked lockfile err = %v, want symlink error", err)
+	}
+	if err := locker.ClearHeld(fileSymState, work); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ClearHeld with symlinked lockfile err = %v, want symlink error", err)
 	}
 }
 

@@ -33,18 +33,21 @@ Install the `subagent-guard` binary and place `subagent-guard-pi-<version>.tgz`
 
 ### Binary discovery
 
-1. `options.binaryPath` (programmatic/test override)
-2. `SUBAGENT_GUARD_BIN` environment variable
-3. `"subagent-guard"` resolved via `PATH`
+1. `options.binaryPath` (programmatic/test override; must be absolute when set)
+2. `SUBAGENT_GUARD_BIN` environment variable (must be absolute when set)
+3. `"subagent-guard"` resolved via `PATH` (default only when both overrides are unset)
 
 ### Config discovery
 
 Configuration is loaded strictly from host-owned locations outside the target
 workspace:
 
-1. `options.configPath` (programmatic/test override)
-2. `SUBAGENT_GUARD_CONFIG` environment variable
+1. `options.configPath` (programmatic/test override; must be absolute when set)
+2. `SUBAGENT_GUARD_CONFIG` environment variable (must be absolute when set)
 3. `~/.config/subagent-guard/config.json`
+
+Explicit config paths and `state_dir` must be absolute non-root paths and are
+never resolved against session `cwd`.
 
 Workspace-local files such as `<cwd>/.pi/subagent-guard.json` are intentionally
 **never** auto-loaded, so untrusted repository contents or parent write tools
@@ -192,7 +195,13 @@ against session `cwd`.
   - a finished writable subagent whose teardown was held
     (`exit_state !== "proven"` or `hooks.teardown_held === true`), or
   - a durable `<stateDir>/locks/*.held.json` unproven-exit lock marker on disk
-    (enforced even across Pi restarts and before `subagent_enable` is called).
+    (enforced even across Pi restarts and before `subagent_enable` is called);
+    existing `state_dir` and `locks/` directories are verified via `lstatSync`
+    to be non-symlink, current-UID-owned directories with no group/other
+    permission bits, failing closed as `unreadable_locks_dir` otherwise. An
+    unreadable or malformed operator config, or an invalid, relative, or `"/"`
+    `state_dir`, also fails closed rather than falling back to the default
+    `state_dir`.
 - Never blocks when only read-only (`readonly: true`) subagents are active or
   when writable subagents exited with `exit_state === "proven"` and
   `teardown_held === false` and no durable `.held.json` lock remains.
@@ -209,7 +218,8 @@ against session `cwd`.
   with control-character-sanitized compact lines showing active count, role,
   elapsed `Ns`/`NmNs`, and `last_tool`.
 - **`/agents` command:**
-  - `/agents` lists all active and finished runs in the current session.
+  - `/agents` lists active and retained finished runs in the current session
+    (oldest settled non-blocking runs are evicted beyond the session cap).
   - `/agents <run_id>` displays detailed supervisor evidence (`workdir`,
     `state`, `exit_code`, `exit_state`, `sandbox`, `hooks`, `changed_paths`,
     `diff_stat`), untrusted `final_reply`, and a bounded `stderr` tail.

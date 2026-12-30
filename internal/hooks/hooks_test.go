@@ -106,3 +106,34 @@ func TestPostExitSuccessAndFailure(t *testing.T) {
 		t.Fatalf("RunPostExit fail: status=%s err=%v", status, err)
 	}
 }
+
+func TestHooksRejectNonAbsoluteAndNonRegularPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "hook.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(tmp)
+	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "relative path", path: "./hook.sh", want: "must be absolute"},
+		{name: "bare PATH name", path: "hook.sh", want: "must be absolute"},
+		{name: "root directory", path: "/", want: "must be absolute"},
+		{name: "directory path", path: tmp, want: "not a regular file"},
+	} {
+		r := &Runner{Config: config.HooksConfig{PreStart: tc.path, TimeoutS: 5}}
+		status, err := r.RunPreStart(context.Background(), PreStartEvent{RunID: "run-bad"})
+		if status != StatusFailed || !errors.Is(err, ErrHookFailed) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: status=%s err=%v, want ErrHookFailed containing %q", tc.name, status, err, tc.want)
+		}
+	}
+}

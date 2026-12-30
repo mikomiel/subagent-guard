@@ -285,6 +285,124 @@ func TestDoctorSkipsBwrapForScoutOnlyConfig(t *testing.T) {
 	}
 }
 
+func TestCheckStateDirPrivateValidation(t *testing.T) {
+	t.Parallel()
+	lookPath := func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	stat := func(path string) (os.FileInfo, error) {
+		if strings.HasPrefix(path, "/usr/bin/") || strings.HasPrefix(path, "/bin/") {
+			return fakeFileInfo{name: filepath.Base(path), mode: 0o755}, nil
+		}
+		return os.Stat(path)
+	}
+	runCheck := func(stateDir string) Check {
+		t.Helper()
+		cfg, _ := baseConfig(t)
+		cfg.StateDir = stateDir
+		report := Run(context.Background(), Options{
+			Mode:     ModeCheck,
+			Config:   cfg,
+			GOOS:     "linux",
+			LookPath: lookPath,
+			Stat:     stat,
+		})
+		c, ok := findCheck(report, "state_dir")
+		if !ok {
+			t.Fatalf("state_dir check missing from %+v", report)
+		}
+		return c
+	}
+
+	root := t.TempDir()
+
+	// Existing 0700 state_dir with 0700 runs/ and locks/ passes.
+	privState := filepath.Join(root, "priv-state")
+	for _, dir := range []string{privState, filepath.Join(privState, "runs"), filepath.Join(privState, "locks")} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c := runCheck(privState); !c.OK {
+		t.Fatalf("private 0700 state_dir failed: %+v", c)
+	}
+
+	// Missing state_dir under a writable parent passes.
+	if c := runCheck(filepath.Join(root, "missing-state")); !c.OK {
+		t.Fatalf("missing state_dir under writable parent failed: %+v", c)
+	}
+
+	// Existing 0755 state_dir fails.
+	openState := filepath.Join(root, "open-state")
+	if err := os.Mkdir(openState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c := runCheck(openState); c.OK || !strings.Contains(c.Detail, "unsafe permissions") {
+		t.Fatalf("0755 state_dir check = %+v, want failure with unsafe permissions", c)
+	}
+
+	// Symlinked state_dir (valid and dangling targets) fails.
+	symState := filepath.Join(root, "sym-state")
+	if err := os.Symlink(privState, symState); err != nil {
+		t.Fatal(err)
+	}
+	if c := runCheck(symState); c.OK || !strings.Contains(c.Detail, "must not be a symlink") {
+		t.Fatalf("symlink state_dir check = %+v, want failure with must not be a symlink", c)
+	}
+	danglingState := filepath.Join(root, "dangling-state")
+	if err := os.Symlink(filepath.Join(root, "no-such-dir"), danglingState); err != nil {
+		t.Fatal(err)
+	}
+	if c := runCheck(danglingState); c.OK || !strings.Contains(c.Detail, "must not be a symlink") {
+		t.Fatalf("dangling symlink state_dir check = %+v, want failure with must not be a symlink", c)
+	}
+
+	// Existing 0700 state_dir with 0755 locks/ fails.
+	openLocksState := filepath.Join(root, "open-locks-state")
+	openLocks := filepath.Join(openLocksState, "locks")
+	for _, dir := range []string{openLocksState, openLocks} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(openLocksState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openLocks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c := runCheck(openLocksState); c.OK || !strings.Contains(c.Detail, "unsafe permissions") {
+		t.Fatalf("0755 locks/ check = %+v, want failure with unsafe permissions", c)
+	}
+
+	// Existing 0700 state_dir with symlinked runs/ fails.
+	symRunsState := filepath.Join(root, "sym-runs-state")
+	if err := os.Mkdir(symRunsState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(symRunsState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(privState, "runs"), filepath.Join(symRunsState, "runs")); err != nil {
+		t.Fatal(err)
+	}
+	if c := runCheck(symRunsState); c.OK || !strings.Contains(c.Detail, "must not be a symlink") {
+		t.Fatalf("symlinked runs/ check = %+v, want failure with must not be a symlink", c)
+	}
+
+	// Relative and root state_dir fail.
+	if c := runCheck("rel/state"); c.OK || !strings.Contains(c.Detail, "absolute path") {
+		t.Fatalf("relative state_dir check = %+v, want absolute path failure", c)
+	}
+	if c := runCheck("/"); c.OK || !strings.Contains(c.Detail, `must not be "/"`) {
+		t.Fatalf("root state_dir check = %+v, want root path failure", c)
+	}
+}
+
 func TestPlatformRequiresLinuxForSandboxedNonScout(t *testing.T) {
 	t.Parallel()
 	cfg, _ := baseConfig(t)

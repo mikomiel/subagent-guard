@@ -49,7 +49,7 @@ func TestScoutDemoEndToEnd(t *testing.T) {
 		MinAvailableMB: 64,
 		MaxOutputBytes: 4096,
 		GracePeriodMS:  500,
-		StateDir:       t.TempDir(),
+		StateDir:       filepath.Join(t.TempDir(), "state"),
 		Roles: map[string]config.RoleConfig{
 			"scout": {
 				Backend:   "scout",
