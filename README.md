@@ -35,6 +35,14 @@ gh attestation verify subagent-guard_<version>_<os>_<arch>.tar.gz --repo mikomie
 gh attestation verify subagent-guard-pi-<version>.tgz --repo mikomiel/subagent-guard
 ```
 
+### Container image
+
+A hardened non-root image is published for Linux `amd64` and `arm64` at
+`ghcr.io/mikomiel/subagent-guard` with immutable version tags and build
+provenance attestations, and the MCP registry entry lives in `server.json`. See
+[Container image](docs/container.md) for stdio invocation, mounts, verification,
+and limitations for `command` and `pi` roles.
+
 ## Quickstart
 
 Check the installed binary version (single-line JSON on `stdout`):
@@ -61,6 +69,7 @@ subagent-guard --help
 - [Configuration reference](docs/configuration.md) — every config field, default, and validation rule.
 - [CLI reference](docs/cli.md) — subcommands, JSON output, and exit codes.
 - [Troubleshooting](docs/troubleshooting.md) — Bubblewrap, memory, lock, hook, and MCP failures.
+- [Container image](docs/container.md) — hardened image, attestation verification, and MCP registry entry.
 - [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
 - [Pure-Go scout backend](docs/scout.md) — optional `backend: "scout"` read-only Go runner, `os.Root` confinement, HTTP hardening, and benchmark.
 - [MCP server](docs/mcp.md) — `subagent-guard mcp` stdio server, tool contracts, `unlock` CLI, and MCP Tasks evaluation.
