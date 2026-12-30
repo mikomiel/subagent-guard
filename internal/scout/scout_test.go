@@ -264,6 +264,158 @@ func TestScoutOpenAIMultiTurnAndSessionContinue(t *testing.T) {
 	}
 }
 
+func TestScoutOpenAIReasoningContentRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves_across_tool_loop_and_continue", func(t *testing.T) {
+		t.Parallel()
+		workDir, _ := setupFixture(t)
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode req: %v", err)
+			}
+			msgs, _ := body["messages"].([]any)
+			w.Header().Set("Content-Type", "application/json")
+			switch step.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"reasoning_content":"Need to inspect hello.txt first.","tool_calls":[{"id":"r1","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+			case 2:
+				found := false
+				for _, raw := range msgs {
+					m, _ := raw.(map[string]any)
+					if m["role"] == "assistant" {
+						found = true
+						if m["reasoning_content"] != "Need to inspect hello.txt first." {
+							t.Errorf("turn 2 assistant reasoning_content = %#v, want echoed reasoning", m["reasoning_content"])
+						}
+						if _, ok := m["tool_calls"]; !ok {
+							t.Errorf("turn 2 assistant missing tool_calls: %#v", m)
+						}
+					}
+				}
+				if !found {
+					t.Errorf("turn 2 missing assistant message: %#v", msgs)
+				}
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"alpha","reasoning_content":"Confirmed alpha."}}],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}`))
+			default:
+				var got []string
+				for _, raw := range msgs {
+					m, _ := raw.(map[string]any)
+					if m["role"] == "assistant" {
+						rc, _ := m["reasoning_content"].(string)
+						got = append(got, rc)
+					}
+				}
+				want := []string{"Need to inspect hello.txt first.", "Confirmed alpha."}
+				if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+					t.Errorf("resumed assistant reasoning_content = %#v, want %#v", got, want)
+				}
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"continued ok","reasoning_content":null}}],"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}}`))
+			}
+		}))
+		defer srv.Close()
+
+		role := config.RoleConfig{
+			Backend:   "scout",
+			APIFamily: "openai",
+			Model:     "example-thinking",
+			BaseURL:   srv.URL + "/v1",
+			Readonly:  true,
+			Tools:     []string{"read"},
+			MaxTurns:  4,
+		}
+		sess := filepath.Join(t.TempDir(), "session.jsonl")
+		var events bytes.Buffer
+		if err := Run(t.Context(), Request{
+			Role:        role,
+			Workdir:     workDir,
+			Prompt:      "read hello.txt",
+			SessionPath: sess,
+			APIKey:      "test-oa-key",
+			EventWriter: &events,
+		}); err != nil {
+			t.Fatalf("first Run() error = %v", err)
+		}
+		if !strings.Contains(events.String(), "alpha") {
+			t.Fatalf("events missing final reply alpha: %s", events.String())
+		}
+		if strings.Contains(events.String(), "Need to inspect hello.txt first.") || strings.Contains(events.String(), "Confirmed alpha.") {
+			t.Fatalf("events must not leak reasoning_content: %s", events.String())
+		}
+		sessRaw, err := os.ReadFile(sess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(sessRaw), `"reasoning_content":"Need to inspect hello.txt first."`) ||
+			!strings.Contains(string(sessRaw), `"reasoning_content":"Confirmed alpha."`) {
+			t.Fatalf("session.jsonl missing reasoning_content: %s", sessRaw)
+		}
+
+		events.Reset()
+		if err := Run(t.Context(), Request{
+			Role:        role,
+			Workdir:     workDir,
+			Prompt:      "follow up",
+			SessionPath: sess,
+			APIKey:      "test-oa-key",
+			EventWriter: &events,
+		}); err != nil {
+			t.Fatalf("resumed Run() error = %v", err)
+		}
+		if !strings.Contains(events.String(), "continued ok") {
+			t.Fatalf("resumed events missing reply: %s", events.String())
+		}
+	})
+
+	t.Run("omits_empty_reasoning_content", func(t *testing.T) {
+		t.Parallel()
+		workDir, _ := setupFixture(t)
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode req: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if step.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"r2","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]}}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`))
+				return
+			}
+			msgs, _ := body["messages"].([]any)
+			for _, raw := range msgs {
+				m, _ := raw.(map[string]any)
+				if m["role"] == "assistant" {
+					if _, present := m["reasoning_content"]; present {
+						t.Errorf("non-thinking assistant message must omit reasoning_content key: %#v", m)
+					}
+				}
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`))
+		}))
+		defer srv.Close()
+
+		role := config.RoleConfig{
+			Backend:   "scout",
+			APIFamily: "openai",
+			Model:     "example-plain",
+			BaseURL:   srv.URL + "/v1",
+			Readonly:  true,
+			Tools:     []string{"read"},
+			MaxTurns:  4,
+		}
+		if err := Run(t.Context(), Request{
+			Role:    role,
+			Workdir: workDir,
+			Prompt:  "read hello.txt",
+			APIKey:  "test-oa-key",
+		}); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	})
+}
+
 func TestScoutAnthropicToolLoopRedirectRefusalAndMaxTurns(t *testing.T) {
 	t.Parallel()
 

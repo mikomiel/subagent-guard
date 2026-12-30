@@ -29,12 +29,13 @@ type ToolCall struct {
 
 // Message is the persisted, provider-neutral transcript message format.
 type Message struct {
-	Role       string     `json:"role"`
-	Text       string     `json:"text,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolName   string     `json:"tool_name,omitempty"`
-	IsError    bool       `json:"is_error,omitempty"`
+	Role             string     `json:"role"`
+	Text             string     `json:"text,omitempty"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	ToolName         string     `json:"tool_name,omitempty"`
+	IsError          bool       `json:"is_error,omitempty"`
 }
 
 // Usage records token counters returned by one LLM API response.
@@ -48,9 +49,10 @@ type Usage struct {
 
 // Completion holds one normalized LLM turn response.
 type Completion struct {
-	Text      string
-	ToolCalls []ToolCall
-	Usage     Usage
+	Text             string
+	ReasoningContent string
+	ToolCalls        []ToolCall
+	Usage            Usage
 }
 
 // Client calls OpenAI-compatible or Anthropic-compatible LLM HTTP APIs without
@@ -152,10 +154,11 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 		Function oaFuncCall `json:"function"`
 	}
 	type oaMsg struct {
-		Role       string       `json:"role"`
-		Content    string       `json:"content,omitempty"`
-		ToolCallID string       `json:"tool_call_id,omitempty"`
-		ToolCalls  []oaToolCall `json:"tool_calls,omitempty"`
+		Role             string       `json:"role"`
+		Content          string       `json:"content,omitempty"`
+		ReasoningContent string       `json:"reasoning_content,omitempty"`
+		ToolCallID       string       `json:"tool_call_id,omitempty"`
+		ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
 	}
 	type oaToolDef struct {
 		Type     string         `json:"type"`
@@ -189,7 +192,12 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 					Function: oaFuncCall{Name: tc.Name, Arguments: argStr},
 				})
 			}
-			oaMsgs = append(oaMsgs, oaMsg{Role: "assistant", Content: m.Text, ToolCalls: calls})
+			oaMsgs = append(oaMsgs, oaMsg{
+				Role:             "assistant",
+				Content:          m.Text,
+				ReasoningContent: m.ReasoningContent,
+				ToolCalls:        calls,
+			})
 		case "tool":
 			oaMsgs = append(oaMsgs, oaMsg{Role: "tool", ToolCallID: m.ToolCallID, Content: m.Text})
 		}
@@ -229,8 +237,9 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content   string       `json:"content"`
-				ToolCalls []oaToolCall `json:"tool_calls"`
+				Content          string       `json:"content"`
+				ReasoningContent string       `json:"reasoning_content"`
+				ToolCalls        []oaToolCall `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
@@ -267,8 +276,9 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 		total = parsed.Usage.PromptTokens + parsed.Usage.CompletionTokens
 	}
 	return Completion{
-		Text:      msg.Content,
-		ToolCalls: calls,
+		Text:             msg.Content,
+		ReasoningContent: msg.ReasoningContent,
+		ToolCalls:        calls,
 		Usage: Usage{
 			Input:       parsed.Usage.PromptTokens,
 			Output:      parsed.Usage.CompletionTokens,

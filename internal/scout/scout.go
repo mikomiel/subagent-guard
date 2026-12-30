@@ -102,9 +102,10 @@ func Run(ctx context.Context, req Request) (err error) {
 
 		emitMessageEnd(req.EventWriter, comp.Text, comp.Usage)
 		messages = append(messages, Message{
-			Role:      "assistant",
-			Text:      comp.Text,
-			ToolCalls: comp.ToolCalls,
+			Role:             "assistant",
+			Text:             comp.Text,
+			ReasoningContent: comp.ReasoningContent,
+			ToolCalls:        comp.ToolCalls,
 		})
 
 		if len(comp.ToolCalls) == 0 {
