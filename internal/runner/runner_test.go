@@ -3008,6 +3008,90 @@ func TestManagerBoundedRunRetention(t *testing.T) {
 			t.Fatalf("old run %s was pruned despite locks/ read error: %v", oldID, err)
 		}
 	})
+
+	t.Run("cross_process_retention_lock_and_missing_parent", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+		oldFinished := baseTime.Add(time.Minute)
+		parentID := "300000000000000000000001"
+		parentDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: parentID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		parentChild := filepath.Join(parentDir, "child")
+		if err := os.Mkdir(parentChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(parentChild, "session.jsonl"), []byte(`{"role":"assistant","content":"hi"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     1,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 1,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now:   func() time.Time { return baseTime.Add(5 * time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		// While another process holds the shared retention read lock, pruning is skipped.
+		releaseRead, err := sandbox.AcquireRetentionReadLock(stateDir)
+		if err != nil {
+			t.Fatalf("AcquireRetentionReadLock err = %v", err)
+		}
+		if _, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}); err != nil {
+			releaseRead()
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(parentDir); err != nil {
+			releaseRead()
+			t.Fatalf("expired parent %s was pruned while retention read lock held: %v", parentID, err)
+		}
+		releaseRead()
+
+		// Once released, the next completed run prunes the expired parent directory.
+		if _, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(parentDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired parent %s should be pruned after read lock release, err=%v", parentID, err)
+		}
+
+		// readParentSession fails closed with ErrRunNotFound when meta.json is gone.
+		missingID := "300000000000000000000099"
+		missingSession := filepath.Join(stateDir, "runs", missingID, "child", "session.jsonl")
+		if _, err := readParentSession(stateDir, missingID, missingSession); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("readParentSession(missing parent) err = %v, want ErrRunNotFound", err)
+		}
+
+		// When parent meta.json exists without session.jsonl (e.g. command backend), return nil, nil.
+		noSessID := "300000000000000000000002"
+		noSessDir := writeSyntheticRun(t, stateDir, JobSnapshot{
+			RunID: noSessID, Role: "ok", Backend: "command", Workdir: workDir,
+			State: StateCompleted, ExitCode: 0, ExitState: procgroup.ExitProven,
+			ChangedPaths: []string{}, StartedAt: baseTime, FinishedAt: &oldFinished,
+		})
+		data, err := readParentSession(stateDir, noSessID, filepath.Join(noSessDir, "child", "session.jsonl"))
+		if err != nil || data != nil {
+			t.Fatalf("readParentSession(existing parent without session) = (%v, %v), want (nil, nil)", data, err)
+		}
+	})
 }
 
 func FuzzStreamReducer(f *testing.F) {

@@ -345,6 +345,70 @@ func writeHeldMarkerAtomic(path string, marker heldMarker) error {
 	return nil
 }
 
+func openRetentionLock(stateDir string) (*os.File, bool, error) {
+	exists, err := CheckExistingPrivateDir(stateDir)
+	if err != nil || !exists {
+		return nil, false, err
+	}
+	locksDir := filepath.Join(stateDir, "locks")
+	if err := EnsurePrivateDir(locksDir); err != nil {
+		return nil, false, err
+	}
+	lockPath := filepath.Join(locksDir, "retention.lock")
+	if _, err := lstatRegularFile(lockPath, "retention lockfile"); err != nil {
+		return nil, false, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, fmt.Errorf("open retention lockfile: %w", err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, false, fmt.Errorf("chmod retention lockfile: %w", err)
+	}
+	return f, true, nil
+}
+
+// AcquireRetentionReadLock acquires a shared cross-process lock on
+// <stateDir>/locks/retention.lock so concurrent disk pruning cannot remove a
+// parent run while Continue reads its metadata and session file.
+// If stateDir does not exist yet, it returns a no-op release without creating it.
+func AcquireRetentionReadLock(stateDir string) (release func(), err error) {
+	f, exists, err := openRetentionLock(stateDir)
+	if err != nil || !exists {
+		return func() {}, err
+	}
+	if err := flockShared(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, errors.ErrUnsupported) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("lock retention read: %w", err)
+	}
+	return func() { _ = unlockAndClose(f) }, nil
+}
+
+// TryAcquireRetentionWriteLock attempts a non-blocking exclusive cross-process
+// lock on <stateDir>/locks/retention.lock before pruning finished runs on disk.
+// When another process holds the lock, acquired is false with err == nil.
+func TryAcquireRetentionWriteLock(stateDir string) (release func(), acquired bool, err error) {
+	f, exists, err := openRetentionLock(stateDir)
+	if err != nil || !exists {
+		return nil, false, err
+	}
+	if err := flockTryExclusive(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, ErrWriterLockHeld) {
+			return nil, false, nil
+		}
+		if errors.Is(err, errors.ErrUnsupported) {
+			return func() {}, true, nil
+		}
+		return nil, false, fmt.Errorf("lock retention write: %w", err)
+	}
+	return func() { _ = unlockAndClose(f) }, true, nil
+}
+
 func unlockAndClose(f *os.File) error {
 	if f == nil {
 		return nil

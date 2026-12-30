@@ -110,9 +110,11 @@ directories whose exit is `proven`, while never pruning active runs,
 `<stateDir>/locks/*.held.json`, or symlinks and unrelated files; `state_dir`,
 `runs/`, and `locks/` are verified as private non-symlink directories before
 disk pruning, and non-`ENOENT` errors reading `<stateDir>/locks/` skip disk
-pruning fail-safely. `Continue` pins its parent run ID until `spawnInternal`
-returns so concurrent disk pruning cannot remove the parent directory before
-session copy.
+pruning fail-safely. `Continue` holds a shared cross-process lock on
+`<stateDir>/locks/retention.lock` while reading parent metadata and
+`session.jsonl` (failing closed with `ErrRunNotFound` if the parent directory
+disappears before session read), and disk pruning skips best-effort if it
+cannot acquire the exclusive lock non-blockingly.
 
 `runner.ObserveWorkspace` runs bounded read-only `git status --porcelain=v1 -z -uall`
 and `git diff --shortstat` commands before and after each run to record

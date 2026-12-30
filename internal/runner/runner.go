@@ -229,9 +229,8 @@ type Manager struct {
 	now        func() time.Time
 
 	mu              sync.Mutex
-	pruneMu         sync.Mutex
+	pruneMu         sync.RWMutex
 	runs            map[string]*managedRun
-	pinnedRuns      map[string]int
 	pendingSlots    int
 	pendingReserved int
 	wg              sync.WaitGroup
@@ -295,13 +294,12 @@ func NewManager(opts Options) (*Manager, error) {
 		opts:       opts,
 		now:        now,
 		runs:       make(map[string]*managedRun),
-		pinnedRuns: make(map[string]int),
 	}, nil
 }
 
 // Spawn admits and starts a new background worker run.
 func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (JobSnapshot, error) {
-	return m.spawnInternal(ctx, req, "", "")
+	return m.spawnInternal(ctx, req, "", nil)
 }
 
 // RunSync starts a worker run and blocks until it exits or ctx is cancelled.
@@ -326,17 +324,9 @@ func (m *Manager) Continue(ctx context.Context, req ContinueRequest) (JobSnapsho
 	if !runIDRE.MatchString(req.ParentRunID) {
 		return JobSnapshot{}, fmt.Errorf("%w: invalid run id %q", ErrRunNotFound, req.ParentRunID)
 	}
-	m.pinRun(req.ParentRunID)
-	defer m.unpinRun(req.ParentRunID)
-	parent, err := m.Status(req.ParentRunID)
+	parent, parentSessionData, err := m.loadResumableParent(req.ParentRunID)
 	if err != nil {
 		return JobSnapshot{}, err
-	}
-	if parent.State == StateRunning {
-		return JobSnapshot{}, fmt.Errorf("%w: run %s is still running", ErrRunNotResumable, parent.RunID)
-	}
-	if parent.ExitState != procgroup.ExitProven {
-		return JobSnapshot{}, fmt.Errorf("%w: run %s exit is %s", ErrRunNotResumable, parent.RunID, parent.ExitState)
 	}
 	workdir := req.Workdir
 	if strings.TrimSpace(workdir) == "" {
@@ -351,11 +341,38 @@ func (m *Manager) Continue(ctx context.Context, req ContinueRequest) (JobSnapsho
 			WaitMemory: req.WaitMemory,
 		},
 		parent.RunID,
-		parent.SessionPath,
+		parentSessionData,
 	)
 }
 
-func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRunID, parentSession string) (JobSnapshot, error) {
+func (m *Manager) loadResumableParent(parentRunID string) (JobSnapshot, []byte, error) {
+	m.pruneMu.RLock()
+	defer m.pruneMu.RUnlock()
+
+	releaseLock, err := sandbox.AcquireRetentionReadLock(m.stateDir)
+	if err != nil {
+		return JobSnapshot{}, nil, err
+	}
+	defer releaseLock()
+
+	parent, err := m.Status(parentRunID)
+	if err != nil {
+		return JobSnapshot{}, nil, err
+	}
+	if parent.State == StateRunning {
+		return JobSnapshot{}, nil, fmt.Errorf("%w: run %s is still running", ErrRunNotResumable, parent.RunID)
+	}
+	if parent.ExitState != procgroup.ExitProven {
+		return JobSnapshot{}, nil, fmt.Errorf("%w: run %s exit is %s", ErrRunNotResumable, parent.RunID, parent.ExitState)
+	}
+	sessionData, err := readParentSession(m.stateDir, parent.RunID, parent.SessionPath)
+	if err != nil {
+		return JobSnapshot{}, nil, err
+	}
+	return parent, sessionData, nil
+}
+
+func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRunID string, parentSessionData []byte) (JobSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return JobSnapshot{}, err
 	}
@@ -426,8 +443,8 @@ func (m *Manager) spawnInternal(ctx context.Context, req SpawnRequest, parentRun
 	}
 
 	sessionPath := filepath.Join(childDir, "session.jsonl")
-	if parentSession != "" {
-		if err := copySessionFile(parentSession, sessionPath); err != nil {
+	if parentSessionData != nil {
+		if err := writeSessionFile(sessionPath, parentSessionData); err != nil {
 			return JobSnapshot{}, err
 		}
 	}
@@ -925,24 +942,6 @@ func (m *Manager) pruneInMemoryRunsLocked() {
 	}
 }
 
-func (m *Manager) pinRun(id string) {
-	m.pruneMu.Lock()
-	m.mu.Lock()
-	m.pinnedRuns[id]++
-	m.mu.Unlock()
-	m.pruneMu.Unlock()
-}
-
-func (m *Manager) unpinRun(id string) {
-	m.mu.Lock()
-	if m.pinnedRuns[id] <= 1 {
-		delete(m.pinnedRuns, id)
-	} else {
-		m.pinnedRuns[id]--
-	}
-	m.mu.Unlock()
-}
-
 func (m *Manager) pruneDiskRuns() {
 	m.pruneMu.Lock()
 	defer m.pruneMu.Unlock()
@@ -951,6 +950,12 @@ func (m *Manager) pruneDiskRuns() {
 	if err != nil || !stateExists {
 		return
 	}
+	releaseLock, acquired, err := sandbox.TryAcquireRetentionWriteLock(m.stateDir)
+	if err != nil || !acquired {
+		return
+	}
+	defer releaseLock()
+
 	protected, err := readHeldRunIDs(m.stateDir)
 	if err != nil {
 		return
@@ -963,9 +968,6 @@ func (m *Manager) pruneDiskRuns() {
 		if active {
 			protected[id] = true
 		}
-	}
-	for id := range m.pinnedRuns {
-		protected[id] = true
 	}
 	m.mu.Unlock()
 
@@ -1497,24 +1499,34 @@ func writeMetaAtomic(path string, snap JobSnapshot) (err error) {
 	return nil
 }
 
-func copySessionFile(src, dst string) (err error) {
+func readParentSession(stateDir, parentRunID, src string) (data []byte, err error) {
+	if src == "" {
+		return nil, nil
+	}
 	info, err := os.Stat(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			metaPath := filepath.Join(stateDir, "runs", parentRunID, "meta.json")
+			if _, merr := os.Lstat(metaPath); merr != nil {
+				if errors.Is(merr, os.ErrNotExist) {
+					return nil, fmt.Errorf("%w: run %s was removed before session copy", ErrRunNotFound, parentRunID)
+				}
+				return nil, fmt.Errorf("lstat parent metadata: %w", merr)
+			}
+			return nil, nil
 		}
-		return fmt.Errorf("stat parent session: %w", err)
+		return nil, fmt.Errorf("stat parent session: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("parent session path is not a regular file")
+		return nil, errors.New("parent session path is not a regular file")
 	}
 	if info.Size() > maxSessionBytes {
-		return fmt.Errorf("parent session exceeds %d bytes", maxSessionBytes)
+		return nil, fmt.Errorf("parent session exceeds %d bytes", maxSessionBytes)
 	}
 
 	in, err := os.Open(src)
 	if err != nil {
-		return fmt.Errorf("open parent session: %w", err)
+		return nil, fmt.Errorf("open parent session: %w", err)
 	}
 	defer func() {
 		if cerr := in.Close(); cerr != nil && err == nil {
@@ -1522,6 +1534,17 @@ func copySessionFile(src, dst string) (err error) {
 		}
 	}()
 
+	data, err = io.ReadAll(io.LimitReader(in, maxSessionBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read parent session: %w", err)
+	}
+	if int64(len(data)) > maxSessionBytes {
+		return nil, fmt.Errorf("parent session exceeds %d bytes", maxSessionBytes)
+	}
+	return data, nil
+}
+
+func writeSessionFile(dst string, data []byte) (err error) {
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("create child session: %w", err)
@@ -1532,8 +1555,8 @@ func copySessionFile(src, dst string) (err error) {
 		}
 	}()
 
-	if _, err := io.Copy(out, io.LimitReader(in, maxSessionBytes+1)); err != nil {
-		return fmt.Errorf("copy session: %w", err)
+	if _, err := out.Write(data); err != nil {
+		return fmt.Errorf("write child session: %w", err)
 	}
 	return nil
 }

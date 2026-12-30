@@ -106,6 +106,7 @@ runs/<run_id>/child/          child mount, session.jsonl, or scout session
 runs/<run_id>/stage/          ephemeral role config (removed on teardown)
 locks/<sha256>.lock           0600 writer lock file
 locks/<sha256>.held.json      durable 0600 unproven-exit marker
+locks/retention.lock          0600 cross-process retention lock
 ```
 
 Run directories are created `0700`. Writer locks are keyed by the canonical
