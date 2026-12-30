@@ -75,6 +75,32 @@ func TestVersionFrom(t *testing.T) {
 	}
 }
 
+func TestVersionOverride(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		override string
+		info     *debug.BuildInfo
+		want     string
+	}{
+		{name: "override without prefix", override: "2.3.4", want: "2.3.4"},
+		{name: "override with v prefix", override: "v2.3.4", want: "2.3.4"},
+		{name: "blank override falls back", override: "  ", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}}, want: "1.2.3"},
+		{name: "bare v override falls back", override: "v", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}}, want: "1.2.3"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := versionFromWithOverride(func() (*debug.BuildInfo, bool) {
+				return tc.info, tc.info != nil
+			}, tc.override)
+			if got != tc.want {
+				t.Fatalf("versionFromWithOverride() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVersionReturnsNonEmpty(t *testing.T) {
 	t.Parallel()
 	if got := Version(); got == "" {
