@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/mikomiel/subagent-guard/internal/config"
+	"github.com/mikomiel/subagent-guard/internal/memguard"
 )
 
 // TestScoutDemoEndToEnd runs the pure-Go scout backend against a loopback
@@ -33,6 +34,10 @@ func TestScoutDemoEndToEnd(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if !strings.Contains(string(body), `"role":"tool"`) {
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"note.txt\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`))
+			return
+		}
+		if !strings.Contains(string(body), "demo scout note") {
+			http.Error(w, "tool result did not contain the synthetic note", http.StatusInternalServerError)
 			return
 		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"demo scout read note.txt"}}],"usage":{"prompt_tokens":18,"completion_tokens":5,"total_tokens":23}}`))
@@ -59,7 +64,10 @@ func TestScoutDemoEndToEnd(t *testing.T) {
 			},
 		},
 	}
-	mgr, err := NewManager(Options{Config: cfg})
+	mgr, err := NewManager(Options{
+		Config: cfg,
+		Guard:  &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,10 @@ This walkthrough takes an installed `subagent-guard` binary through one
 background worker run and shows how to read the result. It uses only synthetic
 paths and needs no model provider, network, or Pi installation.
 
+The CLI worker run requires Linux with readable `/proc/meminfo` for memory
+admission; on another platform admission fails closed. The examples use
+`/workspace/example`; choose any user-writable directory you control.
+
 ## 1. Run one worker
 
 The fastest first run uses the `command` backend, which launches an executable
@@ -55,8 +59,12 @@ subagent-guard run \
 The command prints one JSON run snapshot on stdout. The important fields are
 the supervisor's own observations, not anything the worker claims:
 
-- `state` and `exit_state`: `completed` and `proven` only when the process
-  tree exited cleanly and the group is empty.
+- `state` and `exit_state`: `completed` and `proven` mean the leader exited
+  successfully, remaining members of its process group were reaped, and
+  inherited pipes drained. They do not prove that a descendant which spawned a
+  separate session and closed inherited pipes stayed in that group. This
+  example does not enable Bubblewrap; set `sandbox.enabled: true` when you need
+  filesystem confinement.
 - `supervisor_evidence` (in the MCP envelope) and the snapshot's `sandbox`,
   `hooks`, `changed_paths`, and `diff_stat`: observed by the supervisor.
 - `final_reply`, `turns`, `last_tool`, and `usage`: parsed from worker output.
