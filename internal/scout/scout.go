@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	defaultSystemPrompt = "You are a read-only code scout. Inspect the workspace using only the provided tools and return a concise, factual summary with exact file paths and line numbers."
-	maxSessionBytes     = 8 << 20
+	defaultSystemPrompt       = "You are a read-only code scout. Inspect the workspace using only the provided tools and return a concise, factual summary with exact file paths and line numbers."
+	maxSessionBytes           = 8 << 20
+	interruptedToolResultText = "error: tool execution interrupted before completion"
 )
 
 // ErrMaxTurnsExceeded indicates the scout reached role.MaxTurns without finishing.
@@ -68,7 +69,7 @@ func Run(ctx context.Context, req Request) (err error) {
 		if strings.TrimSpace(req.SessionPath) == "" || len(messages) == 0 {
 			return
 		}
-		if serr := saveSessionAtomic(req.SessionPath, messages); serr != nil {
+		if serr := saveSessionAtomic(req.SessionPath, repairTranscript(messages)); serr != nil {
 			if err != nil {
 				err = fmt.Errorf("%w; save session: %v", err, serr)
 			} else {
@@ -222,7 +223,53 @@ func loadSession(sessionPath string) ([]Message, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan scout session: %w", err)
 	}
-	return msgs, nil
+	return repairTranscript(msgs), nil
+}
+
+// repairTranscript ensures every assistant tool_calls entry is immediately
+// followed by matching tool responses and drops orphaned, duplicate, or
+// unknown tool messages.
+func repairTranscript(messages []Message) []Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	out := make([]Message, 0, len(messages))
+	for i := 0; i < len(messages); {
+		m := messages[i]
+		if m.Role == "tool" {
+			i++
+			continue
+		}
+		out = append(out, m)
+		i++
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
+			continue
+		}
+		answered := make([]bool, len(m.ToolCalls))
+		for i < len(messages) && messages[i].Role == "tool" {
+			tm := messages[i]
+			i++
+			for j, tc := range m.ToolCalls {
+				if !answered[j] && tc.ID == tm.ToolCallID {
+					answered[j] = true
+					out = append(out, tm)
+					break
+				}
+			}
+		}
+		for j, tc := range m.ToolCalls {
+			if !answered[j] {
+				out = append(out, Message{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Name,
+					Text:       interruptedToolResultText,
+					IsError:    true,
+				})
+			}
+		}
+	}
+	return out
 }
 
 func saveSessionAtomic(sessionPath string, messages []Message) error {
