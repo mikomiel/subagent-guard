@@ -182,28 +182,22 @@ func continueSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	}
 	defer func() { _ = mgr.Close() }()
 
-	snap, err := mgr.Continue(ctx, runner.ContinueRequest{
+	snap, runErr := mgr.ContinueSync(ctx, runner.ContinueRequest{
 		ParentRunID: *runID,
 		Prompt:      *prompt,
 		Workdir:     *workdir,
 		WaitMemory:  *waitMemory,
 	})
-	if err != nil {
-		fmt.Fprintf(stderr, "%s continue: %v\n", binaryName, err)
+	if snap.RunID != "" {
+		if code := writeJSON(stdout, stderr, snap); code != 0 {
+			return code
+		}
+	}
+	if runErr != nil {
+		fmt.Fprintf(stderr, "%s continue: %v\n", binaryName, runErr)
 		return 1
 	}
-	waited, waitErr := mgr.Wait(ctx, snap.RunID)
-	if waitErr != nil {
-		waited, _ = mgr.Stop(snap.RunID)
-	}
-	if code := writeJSON(stdout, stderr, waited); code != 0 {
-		return code
-	}
-	if waitErr != nil {
-		fmt.Fprintf(stderr, "%s continue: %v\n", binaryName, waitErr)
-		return 1
-	}
-	if waited.State != runner.StateCompleted {
+	if snap.State != runner.StateCompleted {
 		return 1
 	}
 	return 0

@@ -3092,6 +3092,83 @@ func TestManagerBoundedRunRetention(t *testing.T) {
 			t.Fatalf("readParentSession(existing parent without session) = (%v, %v), want (nil, nil)", data, err)
 		}
 	})
+
+	t.Run("sync_wait_handoff_survives_eviction_and_disk_prune", func(t *testing.T) {
+		t.Parallel()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		workDir := t.TempDir()
+		baseTime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		curTime := baseTime
+		mgr, err := NewManager(Options{
+			Config: config.Config{
+				MaxConcurrent:     2,
+				MinAvailableMB:    64,
+				MaxOutputBytes:    4096,
+				GracePeriodMS:     500,
+				MaxRetainedRuns:   1,
+				RunRetentionHours: 168,
+				StateDir:          stateDir,
+				Roles: map[string]config.RoleConfig{
+					"ok": {Backend: "command", Command: []string{"/bin/true"}, Readonly: true, MaxHeapMB: 64, TimeoutS: 10},
+				},
+			},
+			Guard: &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				curTime = curTime.Add(time.Second)
+				return curTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		// 1. Even after run A finishes, is evicted from mgr.runs, and is pruned from disk
+		// by a newer run B, waitOrStopManaged on the live *managedRun still returns A's snapshot.
+		mrA, snapA, err := mgr.spawnInternal(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir}, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-mrA.done
+		snapB, err := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+		if err != nil || snapB.State != StateCompleted {
+			t.Fatalf("RunSync(B) = (%+v, %v), want completed", snapB, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "runs", snapA.RunID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("run A should be pruned from disk under MaxRetainedRuns=1, err=%v", err)
+		}
+		if _, err := mgr.Status(snapA.RunID); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("Status(A) err = %v, want ErrRunNotFound", err)
+		}
+		gotA, err := waitOrStopManaged(context.Background(), mrA)
+		if err != nil || gotA.RunID != snapA.RunID || gotA.State != StateCompleted {
+			t.Fatalf("waitOrStopManaged(mrA) = (%+v, %v), want completed %s", gotA, err, snapA.RunID)
+		}
+
+		// 2. Concurrent ContinueSync and RunSync under MaxRetainedRuns=1 both return completed snapshots.
+		type syncRes struct {
+			snap JobSnapshot
+			err  error
+		}
+		resCh := make(chan syncRes, 2)
+		go func() {
+			s, e := mgr.ContinueSync(context.Background(), ContinueRequest{ParentRunID: snapB.RunID})
+			resCh <- syncRes{snap: s, err: e}
+		}()
+		go func() {
+			s, e := mgr.RunSync(context.Background(), SpawnRequest{Role: "ok", Workdir: workDir})
+			resCh <- syncRes{snap: s, err: e}
+		}()
+		for range 2 {
+			r := <-resCh
+			if r.err != nil || r.snap.RunID == "" || r.snap.State != StateCompleted {
+				t.Fatalf("concurrent sync run = (%+v, %v), want non-empty completed snapshot", r.snap, r.err)
+			}
+		}
+	})
 }
 
 func FuzzStreamReducer(f *testing.F) {
