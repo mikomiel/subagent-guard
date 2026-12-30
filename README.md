@@ -70,6 +70,8 @@ Print CLI usage with `subagent-guard --help`.
 - [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
 - [Pure-Go scout backend](docs/scout.md) — optional `backend: "scout"` read-only Go runner, `os.Root` confinement, HTTP hardening, and benchmark.
 - [MCP server](docs/mcp.md) — `subagent-guard mcp` stdio server, tool contracts, `unlock` CLI, and MCP Tasks evaluation.
+- [Client setup](docs/clients.md) — copy-paste MCP configuration for Claude Code, Claude Desktop, Cursor, VS Code, Codex CLI, and OpenCode.
+- [Claude Code plugin](docs/claude-code-plugin.md) — plugin install, configuration, update, and removal.
 - [Pi integration](integrations/pi/README.md) — zero-dependency Pi extension and skill package.
 - [Contributing](CONTRIBUTING.md) — local checks, review policy, fork-PR CI workflow, and release flow.
 - [Security](SECURITY.md) — supported versions, private vulnerability reporting, and trust boundaries.

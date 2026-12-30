@@ -1146,6 +1146,7 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 	}
 
 	var capturedArgv []string
+	var capturedEnv []string
 	var stageDirSeen string
 	cfg := config.Config{
 		MaxConcurrent:   2,
@@ -1154,7 +1155,12 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 		GracePeriodMS:   500,
 		StateDir:        t.TempDir(),
 		CgroupMemoryMax: true,
-		Sandbox:         config.SandboxConfig{Enabled: true, Fallback: "fail", AllowNetwork: false},
+		Sandbox: config.SandboxConfig{
+			Enabled:      true,
+			Fallback:     "fail",
+			AllowNetwork: false,
+			EnvAllowlist: []string{"TEST_CGROUP_ALLOW"},
+		},
 		Roles: map[string]config.RoleConfig{
 			"writer": {Backend: "command", Command: []string{"/bin/true"}, Readonly: false, MaxHeapMB: 256, TimeoutS: 10},
 		},
@@ -1163,8 +1169,13 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 		Config:         cfg,
 		Guard:          &memguard.Guard{MinAvailableMB: 64, ReadMeminfo: enoughMem},
 		SandboxPlanner: fakePlanner,
+		BaseEnv: map[string]string{
+			"TEST_CGROUP_ALLOW": "cgroup-allow-val",
+			"TEST_CGROUP_DROP":  "cgroup-drop-val",
+		},
 		WrapCommand: func(_ context.Context, spec LaunchSpec) (LaunchSpec, func() error, error) {
 			capturedArgv = slices.Clone(spec.Argv)
+			capturedEnv = slices.Clone(spec.Env)
 			stageDirSeen = filepath.Join(spec.RunDir, "stage")
 			// Replace outer argv so unit test never runs real bwrap or systemd-run.
 			spec.Argv = []string{"/bin/sh", "-c", "true"}
@@ -1180,8 +1191,25 @@ func TestManagerSandboxCgroupOrderingAndWriterLock(t *testing.T) {
 	if err != nil || snap.State != StateCompleted {
 		t.Fatalf("RunSync error=%v snap=%+v", err, snap)
 	}
-	if len(capturedArgv) == 0 || capturedArgv[0] != "systemd-run" || !slices.Contains(capturedArgv, "/usr/bin/bwrap") {
-		t.Fatalf("expected systemd-run wrapping /usr/bin/bwrap, got %v", capturedArgv)
+	if len(capturedArgv) == 0 || capturedArgv[0] != "systemd-run" || !slices.Contains(capturedArgv, "--scope") || !slices.Contains(capturedArgv, "/usr/bin/bwrap") {
+		t.Fatalf("expected systemd-run --scope wrapping /usr/bin/bwrap, got %v", capturedArgv)
+	}
+	for _, forbidden := range []string{"--clearenv", "TEST_CGROUP_ALLOW", "cgroup-allow-val"} {
+		if slices.Contains(capturedArgv, forbidden) {
+			t.Fatalf("unexpected %q in cgroup+bwrap argv: %v", forbidden, capturedArgv)
+		}
+	}
+	for _, wantEnv := range []string{
+		"TEST_CGROUP_ALLOW=cgroup-allow-val",
+		"HOME=" + sandbox.ContainerHome,
+		"TMPDIR=/tmp",
+	} {
+		if !slices.Contains(capturedEnv, wantEnv) {
+			t.Fatalf("missing %q in cgroup+bwrap env: %v", wantEnv, capturedEnv)
+		}
+	}
+	if slices.Contains(capturedEnv, "TEST_CGROUP_DROP=cgroup-drop-val") {
+		t.Fatalf("unlisted env leaked into cgroup+bwrap env: %v", capturedEnv)
 	}
 	if !snap.Sandbox.Enabled || snap.Sandbox.Confinement != "bwrap" || snap.Sandbox.AllowNetwork {
 		t.Fatalf("unexpected Sandbox diag: %+v", snap.Sandbox)
@@ -2141,6 +2169,16 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 	boundCfg := unboundCfg
 	boundCfg.StateDir = filepath.Join(canonTmp, "state-bound")
 	boundCfg.Sandbox.ReadOnlyBinds = []string{piTree}
+	boundCfg.Sandbox.EnvAllowlist = []string{"TEST_SG_SANDBOX"}
+	boundCfg.Roles = map[string]config.RoleConfig{
+		"custom": {
+			Backend:      "pi",
+			Binary:       treePi,
+			EnvAllowlist: []string{"TEST_SG_ROLE"},
+			MaxHeapMB:    128,
+			TimeoutS:     30,
+		},
+	}
 	var inspectedStageDir string
 	boundMgr, err := NewManager(Options{
 		Config:         boundCfg,
@@ -2165,6 +2203,26 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 			}
 			if !hasSeq("--", treePi) {
 				return LaunchSpec{}, nil, fmt.Errorf("missing custom binary inner argv in %v", spec.Argv)
+			}
+			for _, forbidden := range []string{"TEST_SG_SANDBOX", "sandbox-ok", "TEST_SG_ROLE", "role-ok"} {
+				if slices.Contains(spec.Argv, forbidden) {
+					return LaunchSpec{}, nil, fmt.Errorf("allowlisted env %q leaked into argv: %v", forbidden, spec.Argv)
+				}
+			}
+			for _, wantEnv := range []string{
+				"TEST_SG_SANDBOX=sandbox-ok",
+				"TEST_SG_ROLE=role-ok",
+				"HOME=" + sandbox.ContainerHome,
+				"PI_CODING_AGENT_DIR=" + sandbox.ContainerAgentDir,
+			} {
+				if !slices.Contains(spec.Env, wantEnv) {
+					return LaunchSpec{}, nil, fmt.Errorf("missing %q in spec.Env: %v", wantEnv, spec.Env)
+				}
+			}
+			for _, entry := range spec.Env {
+				if strings.HasPrefix(entry, "TEST_SG_UNLISTED=") {
+					return LaunchSpec{}, nil, fmt.Errorf("unlisted env leaked into spec.Env: %q", entry)
+				}
 			}
 			modelsFile := filepath.Join(stageDir, "models.json")
 			fi, serr := os.Stat(modelsFile)

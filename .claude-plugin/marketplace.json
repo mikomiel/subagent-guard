@@ -1,0 +1,44 @@
+{
+  "name": "subagent-guard",
+  "owner": {
+    "name": "mikomiel"
+  },
+  "description": "Low-RAM background subagent supervision with confinement and proof of exit",
+  "plugins": [
+    {
+      "name": "subagent-guard",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/mikomiel/subagent-guard.git"
+      },
+      "strict": false,
+      "description": "MCP server and skill for supervised background worker runs",
+      "author": {
+        "name": "mikomiel"
+      },
+      "repository": "https://github.com/mikomiel/subagent-guard",
+      "license": "Apache-2.0",
+      "skills": [
+        "./integrations/claude/skills/subagent-workflow"
+      ],
+      "userConfig": {
+        "config_path": {
+          "type": "string",
+          "title": "Configuration file",
+          "description": "Absolute path to the operator subagent-guard JSON configuration, such as /etc/subagent-guard/subagent-guard.json",
+          "required": true
+        }
+      },
+      "mcpServers": {
+        "subagent-guard": {
+          "command": "subagent-guard",
+          "args": [
+            "mcp",
+            "--config",
+            "${user_config.config_path}"
+          ]
+        }
+      }
+    }
+  ]
+}
