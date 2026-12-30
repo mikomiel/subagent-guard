@@ -1,0 +1,6 @@
+.git
+.github
+integrations/pi/node_modules
+integrations/pi/test
+docs
+*.tgz
