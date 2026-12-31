@@ -2254,8 +2254,24 @@ func TestPiBinaryAndEnvAllowlistAndStagedModels(t *testing.T) {
 			if !hasSeq("--ro-bind", piTree, piTree) {
 				return LaunchSpec{}, nil, fmt.Errorf("missing piTree ro-bind in %v", spec.Argv)
 			}
-			if !hasSeq("--ro-bind", stageDir, sandbox.ContainerAgentDir) {
-				return LaunchSpec{}, nil, fmt.Errorf("missing stage ro-bind in %v", spec.Argv)
+			tmpfsIdx := func(target string) int {
+				for i := 0; i <= len(spec.Argv)-2; i++ {
+					if spec.Argv[i] == "--tmpfs" && spec.Argv[i+1] == target {
+						return i
+					}
+				}
+				return -1
+			}
+			rolePath := filepath.Join(stageDir, "role.json")
+			modelsPath := filepath.Join(stageDir, "models.json")
+			targetRole := filepath.Join(sandbox.ContainerAgentDir, "role.json")
+			targetModels := filepath.Join(sandbox.ContainerAgentDir, "models.json")
+			tIdx := tmpfsIdx(sandbox.ContainerAgentDir)
+			if tIdx < 0 || !hasSeq("--ro-bind", rolePath, targetRole) || !hasSeq("--ro-bind", modelsPath, targetModels) {
+				return LaunchSpec{}, nil, fmt.Errorf("missing tmpfs/staged Pi binds in %v", spec.Argv)
+			}
+			if hasSeq("--ro-bind", stageDir, sandbox.ContainerAgentDir) {
+				return LaunchSpec{}, nil, fmt.Errorf("unexpected whole-stage ro-bind for pi role in %v", spec.Argv)
 			}
 			if !hasSeq("--", treePi) {
 				return LaunchSpec{}, nil, fmt.Errorf("missing custom binary inner argv in %v", spec.Argv)

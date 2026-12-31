@@ -193,4 +193,78 @@ func TestLiveBwrapConfinement(t *testing.T) {
 			t.Fatalf("worker env output = %q, want %q", string(out), want)
 		}
 	})
+
+	t.Run("pi agent dir tmpfs allows auth.json lock while keeping staged files immutable", func(t *testing.T) {
+		piRunDir := filepath.Join(stateDir, "runs", "live-pi")
+		piChildDir := filepath.Join(piRunDir, "child")
+		if err := os.MkdirAll(piChildDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		modelsPath := filepath.Join(tmp, "models.json")
+		const modelsBody = "{\"providers\":{}}\n"
+		if err := os.WriteFile(modelsPath, []byte(modelsBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		piStageDir, piCleanup, err := StageRoleConfigWithModels(
+			piRunDir,
+			"pi-role",
+			config.RoleConfig{Backend: "pi", Binary: "/bin/sh", MaxHeapMB: 128, TimeoutS: 10},
+			modelsPath,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = piCleanup() }()
+
+		origRole, err := os.ReadFile(filepath.Join(piStageDir, "role.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		origModels, err := os.ReadFile(filepath.Join(piStageDir, "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		script := strings.Join([]string{
+			`set -eu`,
+			`printf '{}' > "$PI_CODING_AGENT_DIR/auth.json"`,
+			`mkdir "$PI_CODING_AGENT_DIR/auth.json.lock"`,
+			`test -s "$PI_CODING_AGENT_DIR/role.json"`,
+			`test -s "$PI_CODING_AGENT_DIR/models.json"`,
+			`! (echo x > "$PI_CODING_AGENT_DIR/models.json") 2>/dev/null`,
+			`! (echo x > "$PI_CODING_AGENT_DIR/role.json") 2>/dev/null`,
+			`! rm -f "$PI_CODING_AGENT_DIR/models.json" 2>/dev/null`,
+			`echo ok`,
+		}, "; ")
+		plan, err := planner.Plan(PlanRequest{
+			Sandbox:    config.SandboxConfig{Enabled: true, Fallback: "fail", PiModelsPath: modelsPath},
+			Role:       config.RoleConfig{Backend: "pi", Binary: "/bin/sh", Readonly: true, MaxHeapMB: 128},
+			Workdir:    workDir,
+			StateDir:   stateDir,
+			RunDir:     piRunDir,
+			StageDir:   piStageDir,
+			ChildDir:   piChildDir,
+			WorkerArgv: []string{"/bin/sh", "-c", script},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), plan.Argv[0], plan.Argv[1:]...)
+		cmd.Env = plan.Env
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil || strings.TrimSpace(string(out)) != "ok" {
+			t.Fatalf("pi tmpfs check failed: err=%v out=%q", runErr, string(out))
+		}
+		if _, err := os.Lstat(filepath.Join(piStageDir, "auth.json")); !os.IsNotExist(err) {
+			t.Fatalf("auth.json leaked onto host stage dir: err=%v", err)
+		}
+		afterRole, err := os.ReadFile(filepath.Join(piStageDir, "role.json"))
+		if err != nil || string(afterRole) != string(origRole) {
+			t.Fatalf("role.json changed on host: err=%v", err)
+		}
+		afterModels, err := os.ReadFile(filepath.Join(piStageDir, "models.json"))
+		if err != nil || string(afterModels) != string(origModels) {
+			t.Fatalf("models.json changed on host: err=%v", err)
+		}
+	})
 }

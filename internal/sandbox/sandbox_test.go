@@ -204,9 +204,47 @@ func TestPlannerScoutAndWriterArgv(t *testing.T) {
 	if !containsSeq(scoutPlan.Argv, "--session", ContainerSessionPath) {
 		t.Fatalf("pi --session was not rewritten: %v", scoutPlan.Argv)
 	}
-	if !containsSeq(scoutPlan.Argv, "--ro-bind", stageDir, ContainerAgentDir) ||
+	roleStage := filepath.Join(stageDir, "role.json")
+	modelsStage := filepath.Join(stageDir, "models.json")
+	roleTarget := filepath.Join(ContainerAgentDir, "role.json")
+	modelsTarget := filepath.Join(ContainerAgentDir, "models.json")
+	tmpfsIdx := seqIndex(scoutPlan.Argv, "--tmpfs", ContainerAgentDir)
+	roleROIdx := seqIndex(scoutPlan.Argv, "--ro-bind", roleStage, roleTarget)
+	if tmpfsIdx < 0 || roleROIdx <= tmpfsIdx ||
+		containsSeq(scoutPlan.Argv, "--ro-bind", stageDir, ContainerAgentDir) ||
+		containsSeq(scoutPlan.Argv, "--ro-bind", modelsStage, modelsTarget) ||
 		!containsSeq(scoutPlan.Argv, "--bind", childDir, ContainerRunDir) {
-		t.Fatalf("missing isolated stage/child binds: %v", scoutPlan.Argv)
+		t.Fatalf("unexpected pi tmpfs/staged binds (tmpfs=%d roleRO=%d): %v", tmpfsIdx, roleROIdx, scoutPlan.Argv)
+	}
+
+	piModelsPlan, err := p.Plan(PlanRequest{
+		Sandbox: config.SandboxConfig{
+			Enabled:      true,
+			Fallback:     "fail",
+			PiModelsPath: filepath.Join(tmp, "models.json"),
+		},
+		Role: config.RoleConfig{
+			Backend:   "pi",
+			Readonly:  true,
+			MaxHeapMB: 384,
+		},
+		Workdir:    workDir,
+		StateDir:   stateDir,
+		RunDir:     runDir,
+		StageDir:   stageDir,
+		ChildDir:   childDir,
+		WorkerArgv: []string{"pi", "--mode", "json", "inspect"},
+		HostEnv:    hostEnv,
+	})
+	if err != nil {
+		t.Fatalf("piModelsPlan Plan() error = %v", err)
+	}
+	mtIdx := seqIndex(piModelsPlan.Argv, "--tmpfs", ContainerAgentDir)
+	mrIdx := seqIndex(piModelsPlan.Argv, "--ro-bind", roleStage, roleTarget)
+	mmIdx := seqIndex(piModelsPlan.Argv, "--ro-bind", modelsStage, modelsTarget)
+	if mtIdx < 0 || mrIdx <= mtIdx || mmIdx <= mtIdx ||
+		containsSeq(piModelsPlan.Argv, "--ro-bind", stageDir, ContainerAgentDir) {
+		t.Fatalf("unexpected pi+models binds (tmpfs=%d role=%d models=%d): %v", mtIdx, mrIdx, mmIdx, piModelsPlan.Argv)
 	}
 
 	// Writer with network override: RW workspace, .git overlaid RO AFTER --bind.
@@ -229,6 +267,9 @@ func TestPlannerScoutAndWriterArgv(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("writer Plan() error = %v", err)
+	}
+	if !containsSeq(writerPlan.Argv, "--ro-bind", stageDir, ContainerAgentDir) {
+		t.Fatalf("expected non-pi backend to ro-bind stageDir directly: %v", writerPlan.Argv)
 	}
 	if !containsSeq(writerPlan.Argv, "--share-net") || !containsSeq(writerPlan.Argv, "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf") {
 		t.Fatalf("expected network enabled for writer override: %v", writerPlan.Argv)
