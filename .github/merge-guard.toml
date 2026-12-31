@@ -35,3 +35,10 @@ ordinary = [
     "integrations/pi/skills/subagent-workflow/SKILL.md",
 ]
 dependency_update_exemption = false
+
+[advance]
+# After each merge run, update one approved pull request that is behind `main`. `false`
+# for both keys stops the updates. The workflow still runs, and it still needs its key.
+enabled = true
+# Pin updates and other changes that only a maintainer merges fall behind too.
+include_sensitive = true

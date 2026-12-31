@@ -92,6 +92,10 @@ code. `merge-guard-review.yml` and `merge-guard-merge.yml` run from the
 protected default branch and re-read live GitHub state before setting the
 `review` status or merging.
 
+After each merge, `merge-guard-advance.yml` updates one approved pull request of
+this repository that is behind `main`, so that its checks run again. It never
+merges.
+
 Only paths explicitly listed in [.github/merge-guard.toml](.github/merge-guard.toml)
 (`ordinary`) are eligible for automatic merge:
 
