@@ -22,7 +22,7 @@ jobs:
       version: ${{ steps.verify.outputs.version }}
     steps:
       - id: verify
-        uses: mikomiel/merge-guard/actions/release-verify@2960eecd327746db349c2b462f0b5168fc85b27f  # v0.26.1
+        uses: mikomiel/merge-guard/actions/release-verify@e685646230da4f122c491697693776f49ae44a9a  # v0.26.2
 
   binaries:
     needs: verify
@@ -43,7 +43,7 @@ jobs:
           cache: false
       # Go 1.24+ (go 1.27.5) embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
       - name: Build the archives
-        uses: mikomiel/merge-guard/actions/release-go@2960eecd327746db349c2b462f0b5168fc85b27f  # v0.26.1
+        uses: mikomiel/merge-guard/actions/release-go@e685646230da4f122c491697693776f49ae44a9a  # v0.26.2
         with:
           version: ${{ needs.verify.outputs.version }}
           packages: ./cmd/subagent-guard
@@ -187,7 +187,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: mikomiel/merge-guard/actions/release-finalize@2960eecd327746db349c2b462f0b5168fc85b27f  # v0.26.1
+      - uses: mikomiel/merge-guard/actions/release-finalize@e685646230da4f122c491697693776f49ae44a9a  # v0.26.2
 
   # Nothing may depend on this job: the registry is a third party, and it refuses the image
   # until the GHCR package is public. Then run the failed jobs again.
