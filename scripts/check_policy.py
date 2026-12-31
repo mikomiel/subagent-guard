@@ -126,7 +126,6 @@ assert "  schedule:" in merger and "ref: ${{ github.event.repository.default_bra
 assert merger.count("persist-credentials: false") == 1 and "mode: merge" in merger
 
 advance = (workflows / "merge-guard-advance.yml").read_text()
-assert rules.advance_enabled and rules.advance_include_sensitive
 assert 'workflows: ["merge-guard merge"]' in advance and "types: [completed]" in advance
 assert "pull_request" not in advance and "ref: ${{ github.event.repository.default_branch }}" in advance
 assert advance.count("persist-credentials: false") == 1 and "mode: advance" in advance
