@@ -7,7 +7,8 @@ rules = {
     "private-address": rb"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
     "private-domain": rb"\b[a-z0-9][a-z0-9-]*\.(?:internal|lan|intranet)\b",
     # /run/subagent/home is the fixed home directory inside the sandbox, not a host path.
-    "local-path": rb"(?<!/run/subagent)/(?:home|opt|srv|root|Users)/[\w.-]+/",
+    # The exception is exact: this case, and no other path before it.
+    "local-path": rb"(?:(?<!(?-i:(?<![\w./-])/run/subagent))/home|/(?:opt|srv|root|Users))/[\w.-]+/",
     "host-number": rb"\bCT\d{2,5}\b",
 }
 patterns = {name: re.compile(rule, re.I) for name, rule in rules.items()}

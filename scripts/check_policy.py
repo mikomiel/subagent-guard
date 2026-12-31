@@ -268,14 +268,19 @@ assert decision(dict(pr, changed_files=2), diff=dict(comparison, files=mixed)) =
 )
 
 # Join the samples, so that the scanner does not find them in this file.
-for prefix, status in (
-    ("/run/subagent", 0),
-    ("", 1),
-    ("/mnt/c", 1),
-    ("-I", 1),
-    ("/run/other", 1),
+for parts, status in (
+    (("", "run", "subagent", "home"), 0),
+    (("see:", "run", "subagent", "home"), 0),
+    (("", "home"), 1),
+    (("", "mnt", "c", "home"), 1),
+    (("-I", "home"), 1),
+    (("", "run", "other", "home"), 1),
+    (("", "tmp", "run", "subagent", "home"), 1),
+    (("", "RUN", "subagent", "home"), 1),
+    (("", "run", "subagent", "opt"), 1),
+    (("", "run", "subagent", "Users"), 1),
 ):
-    sample = "/".join((prefix, "home", "example", "file"))
+    sample = "/".join((*parts, "example", "file"))
     scan = subprocess.run(
         [sys.executable, "-I", "scripts/check_public.py"],
         input=sample.encode(),
