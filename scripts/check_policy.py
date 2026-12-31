@@ -182,6 +182,7 @@ pr = {
     "reviews": reviews(bot),
     "head_committed_at": stamp,
     "base_changed_at": None,
+    "final_approvers": None,
 }
 runs = [
     {
