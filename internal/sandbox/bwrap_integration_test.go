@@ -195,13 +195,18 @@ func TestLiveBwrapConfinement(t *testing.T) {
 	})
 
 	t.Run("pi agent dir tmpfs allows auth.json lock while keeping staged files immutable", func(t *testing.T) {
+		piRunDir := filepath.Join(stateDir, "runs", "live-pi")
+		piChildDir := filepath.Join(piRunDir, "child")
+		if err := os.MkdirAll(piChildDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		modelsPath := filepath.Join(tmp, "models.json")
 		const modelsBody = "{\"providers\":{}}\n"
 		if err := os.WriteFile(modelsPath, []byte(modelsBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		piStageDir, piCleanup, err := StageRoleConfigWithModels(
-			runDir,
+			piRunDir,
 			"pi-role",
 			config.RoleConfig{Backend: "pi", Binary: "/bin/sh", MaxHeapMB: 128, TimeoutS: 10},
 			modelsPath,
@@ -236,9 +241,9 @@ func TestLiveBwrapConfinement(t *testing.T) {
 			Role:       config.RoleConfig{Backend: "pi", Binary: "/bin/sh", Readonly: true, MaxHeapMB: 128},
 			Workdir:    workDir,
 			StateDir:   stateDir,
-			RunDir:     runDir,
+			RunDir:     piRunDir,
 			StageDir:   piStageDir,
-			ChildDir:   childDir,
+			ChildDir:   piChildDir,
 			WorkerArgv: []string{"/bin/sh", "-c", script},
 		})
 		if err != nil {
