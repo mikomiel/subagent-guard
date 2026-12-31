@@ -18,6 +18,7 @@ assert (
     rules.require_app_approval
     and rules.require_reviewed_head
     and rules.allow_clean_refresh
+    and rules.human_approval_below == "write"
     and not rules.carry_unchanged_diff
 )
 assert rules.gate_context == "review" and not rules.dependency_update_exemption
