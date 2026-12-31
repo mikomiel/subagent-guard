@@ -311,11 +311,26 @@ func (p *Planner) Plan(req PlanRequest) (Plan, error) {
 		}
 	}
 
-	argv = append(
-		argv,
-		"--ro-bind", canonStage, ContainerAgentDir,
-		"--bind", canonChild, ContainerRunDir,
-	)
+	if req.Role.Backend == "pi" {
+		argv = append(
+			argv,
+			"--tmpfs", ContainerAgentDir,
+			"--ro-bind", filepath.Join(canonStage, "role.json"), filepath.Join(ContainerAgentDir, "role.json"),
+		)
+		if req.Sandbox.PiModelsPath != "" {
+			argv = append(
+				argv,
+				"--ro-bind", filepath.Join(canonStage, "models.json"), filepath.Join(ContainerAgentDir, "models.json"),
+			)
+		}
+		argv = append(argv, "--bind", canonChild, ContainerRunDir)
+	} else {
+		argv = append(
+			argv,
+			"--ro-bind", canonStage, ContainerAgentDir,
+			"--bind", canonChild, ContainerRunDir,
+		)
+	}
 
 	if req.Role.Readonly {
 		argv = append(argv, "--ro-bind", canonWork, canonWork)

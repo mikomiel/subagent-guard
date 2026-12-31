@@ -140,7 +140,11 @@ inside a read-only sandbox mount such as `/usr`, `/usr/local`, or
   explicitly allowlisted env vars so allowlisted credentials stay out of `bwrap`
   argv, pins only the non-secret fixed container values with `--setenv`,
   handles merged-`/usr`
-  symlinks, mounts `stage/` read-only and `child/` read-write, rejects unsafe
+  symlinks, mounts `stage/` read-only directly for non-`pi` backends (for
+  `backend: "pi"`, mounts an ephemeral `--tmpfs` at `$PI_CODING_AGENT_DIR` with
+  `role.json` and optional `models.json` overlaid read-only so Pi's `auth.json`
+  and `auth.json.lock` work without host writes or cross-worker contention) and
+  `child/` read-write, rejects unsafe
   root/system/home workdirs and `StateDir`/`stage`/`child` overlap for all
   roles, supports optional `allowed_workdir_roots`, validates `.git` pointer
   targets for real Git metadata markers and safety bounds, overlays `.git`
@@ -156,9 +160,9 @@ inside a read-only sandbox mount such as `/usr`, `/usr/local`, or
   definition to `<runDir>/stage/role.json` (`0700`/`0600`) and, when
   `sandbox.pi_models_path` is set for a `backend: "pi"` role with
   `sandbox.enabled: true`, stages a validated non-symlink JSON copy (`<= 1 MiB`)
-  at `<runDir>/stage/models.json` (`0600`, mounted read-only at
-  `$PI_CODING_AGENT_DIR/models.json`). Deletes the stage directory
-  during teardown.
+  at `<runDir>/stage/models.json` (`0600`, overlaid read-only at
+  `$PI_CODING_AGENT_DIR/models.json` over the ephemeral `--tmpfs`). Deletes the
+  stage directory during teardown.
 - **Single-writer locking (`lock.go`, `lock_unix.go`, `lock_other.go`, `privdir.go`)**:
   `EnsurePrivateDir` validates that `state_dir`, `runs/`, and `locks/` are
   absolute non-root, non-symlink directories owned by the effective user (on
