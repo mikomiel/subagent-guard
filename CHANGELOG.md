@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/mikomiel/subagent-guard/compare/v0.4.0...v0.4.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **sandbox:** mount tmpfs Pi agent dir with read-only staged files ([#64](https://github.com/mikomiel/subagent-guard/issues/64)) ([79ef498](https://github.com/mikomiel/subagent-guard/commit/79ef4987dfac938064336de2e98980aca783ac34))
+
 ## [0.4.0](https://github.com/mikomiel/subagent-guard/compare/v0.3.1...v0.4.0) (2026-12-30)
 
 
