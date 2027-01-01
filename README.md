@@ -3,80 +3,171 @@
 [![CI](https://github.com/mikomiel/subagent-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/mikomiel/subagent-guard/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/mikomiel/subagent-guard)](LICENSE)
 
-`subagent-guard` is a low-RAM Go worker supervisor for coding-agent background delegation. It is designed to supervise background worker processes with:
+Run background workers for coding agents on Linux, with memory checks and process cleanup.
 
-- `/proc/meminfo` `MemAvailable` admission guards and explicit heap caps for Node workers.
-- POSIX process-group reaping and proven-exit accounting so background trees do not outlive their run.
-- Constant-memory NDJSON stream reduction for bounded status and summary output.
-- Fail-closed Bubblewrap (`bwrap`) confinement with an allowlisted filesystem layout and single-writer directory locking.
-- Generic `pre_start` and `post_exit` JSON-stdin lifecycle hooks for host-specific admission and auditing.
-- A zero-dependency Pi package extension (`integrations/pi/`) for fenced background wakeups.
-- A stdio MCP server entrypoint alongside the supervisor CLI.
+A coding agent that starts background workers can fill the memory of a small
+machine and leave processes behind. `subagent-guard` checks free memory before
+it starts a worker. When the run ends, it kills what is left in the process
+group of the worker, and it tells you if it could not prove that the group is
+gone. Use it as an [MCP](https://modelcontextprotocol.io) server or from the
+command line.
 
-> **Status:** The core worker runner (`internal/config`, `internal/memguard`, `internal/procgroup`, `internal/runner`), fail-closed Bubblewrap confinement with optional `allowed_workdir_roots` and durable unproven-exit `.held.json` writer locks (`internal/sandbox`), generic `pre_start`/`post_exit` hooks (`internal/hooks`), the stdio MCP server (`internal/mcpserver`), the optional pure-Go read-only `scout` backend (`internal/scout`), and CLI subcommands (`run`, `continue`, `status`, `unlock`, `mcp`, `version`, `--help`) are implemented. Live Bubblewrap tests stay skipped by default (`SUBAGENT_GUARD_LIVE_BWRAP_TESTS=1` opts in on an isolated Linux VM). The Pi extension lives in `integrations/pi/`.
+Workers run on Linux only. A
+[Bubblewrap](https://github.com/containers/bubblewrap) sandbox is available, but
+it is off until you add a `sandbox` block to the configuration. It is not a
+boundary for untrusted code.
 
-## Install
+## What you get
 
-### From source (Go 1.27.5+)
+- **A memory check before each start.** A worker is refused when available
+  memory is below your limit plus the memory reserved for the new worker and for
+  the active workers of the same server. Separate `run` commands do not count
+  each other.
+- **Process cleanup with a clear result.** `exit_state` is `proven` or
+  `unproven`. After an unproven exit of a worker that may write, its directory
+  stays locked for other such workers until you clear it.
+- **Settings that the caller cannot change.** Executables, hooks and sandbox
+  settings come only from your configuration file. An MCP client picks a role,
+  a directory and a prompt.
+- **Short results.** The client gets a bounded summary. Over MCP, facts seen by
+  the supervisor are kept apart from untrusted worker output.
 
-```sh
-go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest
-```
+## Try it
 
-### From GitHub Releases
-
-Download the platform binary archive (`subagent-guard_<version>_<os>_<arch>.tar.gz`), the Pi package archive (`subagent-guard-pi-<version>.tgz`), and `SHA256SUMS` from the [GitHub Releases](https://github.com/mikomiel/subagent-guard/releases) page.
-
-Verify checksums and GitHub build provenance attestations before running or installing downloaded archives:
-
-```sh
-sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify subagent-guard_<version>_<os>_<arch>.tar.gz --repo mikomiel/subagent-guard
-gh attestation verify subagent-guard-pi-<version>.tgz --repo mikomiel/subagent-guard
-```
-
-### Container image
-
-A hardened non-root image is published for Linux `amd64` and `arm64` at
-`ghcr.io/mikomiel/subagent-guard` with immutable version tags and build
-provenance attestations, and the MCP registry entry lives in `server.json`. See
-[Container image](docs/container.md) for stdio invocation, mounts, verification,
-and limitations for `command` and `pi` roles.
-
-## Quickstart
-
-Check the installed binary version (single-line JSON on `stdout`):
+You need Linux with `curl`, `tar`, `git` and `sha256sum`. You do not need a
+model, an API key or root access.
 
 ```sh
-subagent-guard --version
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/mikomiel/subagent-guard/releases/latest | sed 's|.*/v||')
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+NAME="subagent-guard_${VERSION}_linux_${ARCH}"
+URL="https://github.com/mikomiel/subagent-guard/releases/download/v${VERSION}"
+
+curl -fsSLO "$URL/$NAME.tar.gz" && curl -fsSLO "$URL/SHA256SUMS" &&
+  sha256sum --check --ignore-missing SHA256SUMS && tar -xzf "$NAME.tar.gz" &&
+  install -D -m 755 "$NAME/subagent-guard" ~/.local/bin/subagent-guard
+
+git clone --depth 1 https://github.com/mikomiel/subagent-guard
+SUBAGENT_GUARD_BIN=~/.local/bin/subagent-guard subagent-guard/examples/demo/run.sh
 ```
 
-Then run the [quickstart](docs/quickstart.md) to check a configuration and
-complete one worker run end to end, or run the repository demo:
+The demo prints one JSON object. Some of its fields:
+
+```json
+{
+  "state": "completed",
+  "exit_state": "proven",
+  "final_reply": "demo reply",
+  "available_mb": 13255,
+  "reserved_mb": 64
+}
+```
+
+The demo worker leaves a `sleep` process behind on purpose. `"exit_state":
+"proven"` means that no live process was left in its group. The demo runs
+without the sandbox.
+
+Put `~/.local/bin` on your `PATH`, then follow the
+[quickstart](docs/quickstart.md) to run a worker with your own configuration.
+
+### Other ways to install
+
+- **Go 1.27.5 or later:**
+  `go install github.com/mikomiel/subagent-guard/cmd/subagent-guard@latest`.
+  Your Go `bin` directory must be on `PATH`.
+- **Container image:** `ghcr.io/mikomiel/subagent-guard` for Linux `amd64` and
+  `arm64`. See [Container image](docs/container.md), also for its limits.
+- **macOS archives** are on the
+  [releases page](https://github.com/mikomiel/subagent-guard/releases). They can
+  start the server, but workers do not run there.
+
+Optional: check where an archive was built. This needs a recent
+[GitHub CLI](https://cli.github.com) and `gh auth login`.
 
 ```sh
-SUBAGENT_GUARD_BIN=/path/to/subagent-guard examples/demo/run.sh
+gh attestation verify "$NAME.tar.gz" --repo mikomiel/subagent-guard
 ```
 
-Print CLI usage with `subagent-guard --help`.
+The same command works for the Pi package, `subagent-guard-pi-<version>.tgz`.
 
-## Documentation and policies
+## Use it from your coding agent
 
-- [Preflight and diagnostics](docs/preflight.md) — offline `check`, live `doctor`, and `status --all` diagnostics.
-- [Configuration reference](docs/configuration.md) — every config field, default, and validation rule.
-- [CLI reference](docs/cli.md) — subcommands, JSON output, and exit codes.
-- [Troubleshooting](docs/troubleshooting.md) — Bubblewrap, memory, lock, hook, and MCP failures.
-- [Container image](docs/container.md) — hardened image, attestation verification, and MCP registry entry.
-- [Architecture](docs/architecture.md) — component design, confinement model, hooks, MCP server, and Pi integration.
-- [Pure-Go scout backend](docs/scout.md) — optional `backend: "scout"` read-only Go runner, `os.Root` confinement, HTTP hardening, and benchmark.
-- [MCP server](docs/mcp.md) — `subagent-guard mcp` stdio server, tool contracts, `unlock` CLI, and MCP Tasks evaluation.
-- [Client setup](docs/clients.md) — copy-paste MCP configuration for Claude Code, Claude Desktop, Cursor, VS Code, Codex CLI, and OpenCode.
-- [Claude Code plugin](docs/claude-code-plugin.md) — plugin install, configuration, update, and removal.
-- [Pi integration](integrations/pi/README.md) — zero-dependency Pi extension and skill package.
-- [Contributing](CONTRIBUTING.md) — local checks, review policy, fork-PR CI workflow, and release flow.
-- [Security](SECURITY.md) — supported versions, private vulnerability reporting, and trust boundaries.
-- [Agent-assisted setup](docs/agent-setup.md) — pinned prompts that guide a coding agent through installation, configuration, preflight, and a first run.
-- [When to use subagent-guard](docs/comparison.md) — good fit, non-goals, and comparison with simpler delegation options.
-- [Benchmarks](docs/benchmarks.md) — how to run the scout benchmark and measure live memory without fabricated numbers.
-- [Code of conduct](CODE_OF_CONDUCT.md) — participation standards.
-- [License](LICENSE) — Apache-2.0.
+You need the binary and a configuration file first. Start from
+[examples/subagent-guard.json](examples/subagent-guard.json). It uses `pi` roles
+with the sandbox on and the network off. Change the example provider and model
+names. If the model is remote, set `allow_network` to `true` and add the name of
+your API key variable to `env_allowlist`. Then run
+`subagent-guard doctor --config <path>`. It does not test the connection to the
+model. A coding agent can do these steps with you: see
+[Agent-assisted setup](docs/agent-setup.md).
+
+- **Claude Code:** the plugin adds the MCP server and a skill. It does not
+  install the binary. Then
+  [give it your configuration file](docs/claude-code-plugin.md#configure).
+
+  ```sh
+  claude plugin marketplace add mikomiel/subagent-guard
+  claude plugin install subagent-guard@subagent-guard
+  ```
+
+- **Cursor, VS Code, Codex CLI, OpenCode, Claude Desktop:** copy the
+  configuration from [Client setup](docs/clients.md).
+- **Pi:** use the [Pi extension](docs/pi-extension.md).
+- **MCP Registry:** the name is `io.github.mikomiel/subagent-guard`.
+
+## What can a worker be?
+
+| Backend | What runs | Confinement |
+| --- | --- | --- |
+| `scout` | A read-only file explorer inside the Go process. It calls an OpenAI-compatible or Anthropic-compatible API. | Path checks in the process, no Bubblewrap |
+| `pi` | The [Pi](https://pi.dev) coding agent, which you install. | Bubblewrap, if you turn it on |
+| `command` | A fixed command from your configuration that prints JSON events. It does not receive the prompt. | Bubblewrap, if you turn it on |
+
+Claude Code, Codex and other MCP clients can start these workers. They are not
+worker types. See [Choosing a backend](docs/comparison.md#choosing-a-backend).
+
+## Do you need it?
+
+Yes, if:
+
+- a coding agent starts workers on a Linux machine with limited memory
+- you want one configuration file to decide what workers may run
+- you need to know whether a worker really exited
+
+No, if:
+
+- the subagents built into your coding agent are enough
+- you need to isolate untrusted code: use a virtual machine
+- you need a queue, a daemon or more than one machine
+
+See also [Compared with simpler options](docs/comparison.md#compared-with-simpler-options).
+
+## Limits
+
+- It manages only the workers that it starts. It does not find or stop
+  processes left by other tools.
+- `proven` covers the process group of the worker. Without Bubblewrap, a process
+  that moves to its own session can escape it.
+- The memory check is not a hard limit on a running worker. `cgroup_memory_max`
+  adds one for `pi` and `command` workers, and needs `systemd-run`.
+- Bubblewrap is not a virtual machine or a kernel boundary. See the
+  [security policy](SECURITY.md).
+
+## Documentation
+
+- [Quickstart](docs/quickstart.md): one worker run from start to end
+- [Configuration](docs/configuration.md): every field, default and rule
+- [CLI](docs/cli.md): commands, JSON output and exit codes
+- [Troubleshooting](docs/troubleshooting.md): sandbox, memory, lock, hook and MCP failures
+- [Architecture](docs/architecture.md): design, sandbox model and hooks
+- [All documentation](docs)
+
+Questions and bugs: [open an issue](https://github.com/mikomiel/subagent-guard/issues/new/choose).
+To change the code, read [Contributing](CONTRIBUTING.md) and the
+[code of conduct](CODE_OF_CONDUCT.md). Report a vulnerability in private, as the
+[security policy](SECURITY.md) says.
+
+## License
+
+[Apache-2.0](LICENSE)
