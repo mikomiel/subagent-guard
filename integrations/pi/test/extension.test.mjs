@@ -14,7 +14,7 @@ import {
 } from "../lib/config.js";
 import { createDeliveryController } from "../lib/delivery.js";
 import { findDurableHold, isWithinDir, pathsOverlap } from "../lib/guard.js";
-import { DEFAULT_MAX_SESSION_RUNS, createRunSupervisor } from "../lib/runner.js";
+import { DEFAULT_MAX_SESSION_RUNS, createRunSupervisor, formatRunEnvelope } from "../lib/runner.js";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -2240,4 +2240,47 @@ test("rejects relative host config/binary/state paths and unsafe state/locks dir
     assert.equal(linkBlock?.block, true);
     assert.match(linkBlock?.reason ?? "", /SUBAGENT_WRITER_ACTIVE.*unreadable_locks_dir.*must not be a symlink/);
   }
+});
+
+test("formatRunEnvelope places assistant stop reason and error in worker_output when set", () => {
+  const base = {
+    handleId: "h1",
+    goRunId: "r1",
+    role: "researcher",
+    workdir: "/tmp/synthetic",
+    readonly: true,
+    state: "completed",
+    exitCode: 0,
+    exitState: "proven",
+    stopped: false,
+    changedPaths: [],
+    diffStat: "",
+    sandbox: { enabled: true, confinement: "bwrap", readonly: true, allow_network: true },
+    hooks: { pre_start: "none", post_exit: "none", teardown_held: false },
+    startedAt: "2027-01-01T00:00:00Z",
+    finalReply: "",
+    replyTruncated: false,
+    turns: 1,
+    lastTool: "",
+    usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, total_tokens: 0 },
+    error: "",
+    assistantStopReason: "",
+    assistantError: "",
+  };
+
+  const clean = formatRunEnvelope(base);
+  assert.equal("assistant_stop_reason" in clean.worker_output, false);
+  assert.equal("assistant_error" in clean.worker_output, false);
+
+  const failed = formatRunEnvelope({
+    ...base,
+    state: "failed",
+    error: "pi assistant message ended with stopReason=error",
+    assistantStopReason: "error",
+    assistantError: "provider error 402",
+  });
+  assert.equal(failed.supervisor_evidence.error, "pi assistant message ended with stopReason=error");
+  assert.equal(failed.worker_output.assistant_stop_reason, "error");
+  assert.equal(failed.worker_output.assistant_error, "provider error 402");
+  assert.equal(failed.worker_output.untrusted, true);
 });
