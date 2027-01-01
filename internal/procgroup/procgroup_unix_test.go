@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -180,5 +181,79 @@ func TestRunIOWriterEscapedChild(t *testing.T) {
 	}
 	if took < grace || took > grace+2*time.Second {
 		t.Errorf("Run took %v, expected roughly %v", took, grace)
+	}
+}
+
+func TestHelperSameSessionNewPgrp(t *testing.T) {
+	if os.Getenv("SUBAGENT_GUARD_PROCGROUP_HELPER") != "1" {
+		return
+	}
+	if err := syscall.Setpgid(0, 0); err != nil {
+		t.Fatalf("setpgid: %v", err)
+	}
+	signal.Ignore(syscall.SIGTERM)
+	pid := os.Getpid()
+	pgid := syscall.Getpgrp()
+	pidFile := os.Getenv("SUBAGENT_GUARD_HELPER_PIDFILE")
+	tmp := pidFile + ".new"
+	data := []byte(strconv.Itoa(pid) + " " + strconv.Itoa(pgid) + "\n")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write helper pidfile: %v", err)
+	}
+	if err := os.Rename(tmp, pidFile); err != nil {
+		t.Fatalf("rename helper pidfile: %v", err)
+	}
+	time.Sleep(60 * time.Second)
+}
+
+func TestRunKillsSameSessionDifferentPgrp(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs /proc session scan")
+	}
+	t.Parallel()
+
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c",
+		`SUBAGENT_GUARD_PROCGROUP_HELPER=1 SUBAGENT_GUARD_HELPER_PIDFILE="$1" "$0" -test.run=^TestHelperSameSessionNewPgrp$ >/dev/null 2>&1 &
+		while [ ! -e "$1" ]; do sleep 0.01; done; echo ok`, os.Args[0], pidFile)
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			parts := strings.Fields(string(raw))
+			if len(parts) >= 1 {
+				if pid, err := strconv.Atoi(parts[0]); err == nil {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		}
+	})
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	res, err := Run(cmd, 2*time.Second)
+	if err != nil || res.Stopped || res.ExitCode != 0 || res.ExitState != ExitProven || strings.TrimSpace(out.String()) != "ok" {
+		t.Fatalf("res=%+v err=%v out=%q", res, err, out.String())
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Fields(string(raw))
+	if len(parts) != 2 {
+		t.Fatalf("unexpected helper pidfile content %q", string(raw))
+	}
+	helperPID, err := strconv.Atoi(parts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperPGID, err := strconv.Atoi(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helperPGID != helperPID {
+		t.Fatalf("helper did not enter its own process group: pid=%d pgid=%d", helperPID, helperPGID)
+	}
+	for end := time.Now().Add(5 * time.Second); !isGone(helperPID); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("same-session helper %d (pgid %d) still runs", helperPID, helperPGID)
+		}
 	}
 }
