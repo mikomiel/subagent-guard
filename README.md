@@ -46,10 +46,9 @@ URL="https://github.com/mikomiel/subagent-guard/releases/download/v${VERSION}"
 
 curl -fsSLO "$URL/$NAME.tar.gz" && curl -fsSLO "$URL/SHA256SUMS" &&
   sha256sum --check --ignore-missing SHA256SUMS && tar -xzf "$NAME.tar.gz" &&
-  install -D -m 755 "$NAME/subagent-guard" ~/.local/bin/subagent-guard
-
-git clone --depth 1 https://github.com/mikomiel/subagent-guard
-SUBAGENT_GUARD_BIN=~/.local/bin/subagent-guard subagent-guard/examples/demo/run.sh
+  install -D -m 755 "$NAME/subagent-guard" ~/.local/bin/subagent-guard &&
+  git clone --depth 1 https://github.com/mikomiel/subagent-guard &&
+  SUBAGENT_GUARD_BIN=~/.local/bin/subagent-guard subagent-guard/examples/demo/run.sh
 ```
 
 The demo prints one JSON object. Some of its fields:
