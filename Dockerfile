@@ -17,7 +17,7 @@ FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f4
 # The MCP registry accepts the image only with the name of server.json in the first label.
 LABEL io.modelcontextprotocol.server.name="io.github.mikomiel/subagent-guard" \
       org.opencontainers.image.title="subagent-guard" \
-      org.opencontainers.image.description="Low-RAM background worker supervisor for coding agents" \
+      org.opencontainers.image.description="Run background workers for coding agents on Linux, with memory checks and process cleanup." \
       org.opencontainers.image.source="https://github.com/mikomiel/subagent-guard" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY LICENSE /licenses/LICENSE
