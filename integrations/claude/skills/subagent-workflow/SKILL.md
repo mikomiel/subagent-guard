@@ -54,8 +54,8 @@ Verify completion from `supervisor_evidence`:
 - Accept changes only when `state` is `completed` and `exit_state` is `proven`.
 - While `state` is `running` and wait or stop accepts the run, it is still
   active: inspect or stop it, and do not treat its initial `exit_state` as a
-  final result. A persisted `running` snapshot that returns a not-live error
-  (`ErrRunNotLive`) after a supervisor interruption is not proof that a worker
+  final result. A persisted `running` snapshot that returns the `RUN_NOT_LIVE`
+  error code after a supervisor interruption is not proof that a worker
   is still active or supervised; report it to the operator.
 - A terminal readonly run (including `scout`) takes no writer lock and leaves
   no durable writer hold.

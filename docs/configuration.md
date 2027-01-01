@@ -11,7 +11,7 @@ to `SUBAGENT_GUARD_CONFIG`; `run`, `continue`, `status`, and `unlock` require
 `--config`:
 
 ```sh
-subagent-guard run --config /workspace/example/subagent-guard.json \
+subagent-guard run --config /etc/subagent-guard/subagent-guard.json \
   --role scout --workdir /workspace/example/project --prompt "Inspect the tree"
 ```
 
@@ -19,8 +19,8 @@ subagent-guard run --config /workspace/example/subagent-guard.json \
 
 | Field | Type | Default | Validation and meaning |
 | --- | --- | --- | --- |
-| `max_concurrent` | integer | `3` | `1..64`. Maximum active runs, including runs admitted but not yet started. |
-| `min_available_mb` | integer | `1024` | `>= 64`. `MemAvailable` from `/proc/meminfo` must be at least this plus the summed `max_heap_mb` reserve of active and incoming runs. |
+| `max_concurrent` | integer | `3` | `1..64`. Maximum active runs per supervisor manager, including runs admitted but not yet started. Each process has its own manager, so independent CLI processes that share a `state_dir` do not share this count. |
+| `min_available_mb` | integer | `1024` | `>= 64`. `MemAvailable` from `/proc/meminfo` must be at least this plus the summed `max_heap_mb` reserve of the active and incoming runs of one supervisor manager. Reservations of other processes are not counted, even with the same `state_dir`. |
 | `max_output_bytes` | integer | `65536` | `1024..16777216`. Cap on reduced worker output kept in memory for the run summary. |
 | `grace_period_ms` | integer | `3000` | `50..60000`. Grace window between `SIGTERM` and `SIGKILL` for process groups and hooks. |
 | `max_retained_runs` | integer | `200` | `1..10000`. Maximum finished runs kept on disk (in-memory cache retains at most `min(max_retained_runs, 64)` finished entries; older entries load from `meta.json` on demand). Active, `state: "running"`, unproven, `teardown_held`, pinned `continue` parent, and `.held.json`-referenced runs are never pruned. |
@@ -50,8 +50,10 @@ only fixed container defaults (`PATH`, `HOME`, `TMPDIR`, `PI_CODING_AGENT_DIR`,
 and `NODE_OPTIONS`) plus explicitly allowlisted variables so allowlisted
 credentials never appear in Bubblewrap argv. Only the fixed non-secret container
 constants (`HOME`, `TMPDIR`, `PI_CODING_AGENT_DIR`, and `NODE_OPTIONS`) are
-also passed via `--setenv`, and the heap cap is applied through
-`NODE_OPTIONS=--max-old-space-size=<max_heap_mb>`. Missing `bwrap`, missing
+also passed via `--setenv`, and the Node.js heap cap is passed through
+`NODE_OPTIONS=--max-old-space-size=<max_heap_mb>`. It limits only the old-space
+memory of Node.js processes, not of other programs. It is not the optional
+cgroup memory limit (`cgroup_memory_max`). Missing `bwrap`, missing
 `/usr`, invalid `.git` pointers, inaccessible mounts, or any planner error
 denies the launch.
 
@@ -86,12 +88,12 @@ Every role requires a `backend`: `pi`, `command`, or `scout`.
 | `base_url` | string | required for `scout` | `scout` only. `https://`, or `http://` only for loopback hosts (`127.0.0.1`, `localhost`, `::1`). No userinfo, whitespace, or NUL bytes. Trailing `/` is trimmed. |
 | `api_key_env` | string | empty | `scout` only. Environment variable name matching `[A-Za-z_][A-Za-z0-9_]{0,127}`. When non-empty, the variable must be set and non-empty at run time, or the run fails closed. Omitting it permits unauthenticated endpoints such as local loopback servers. Values are never logged. |
 | `max_turns` | integer | `16` | `scout` only: `1..64`. Exhausting turns fails the run with `max_turns` reached. Forbidden on other backends. |
-| `effort` | string | empty | `""`, `low`, `medium`, or `high`. Used as `--thinking` for `pi` and `reasoning_effort` for `scout`. |
+| `effort` | string | empty | `""`, `low`, `medium`, or `high`. Used as `--thinking` for `pi`, and as `reasoning_effort` for `scout` with the `openai` API family. The `anthropic` family does not send it. |
 | `readonly` | boolean | `false` for `pi`/`command`; `true` for `scout` | Readonly runs mount the workdir read-only (Bubblewrap), take no writer lock, and skip writer-hold checks. `scout` rejects explicit `false`. |
 | `allow_network` | boolean | unset (inherit `sandbox.allow_network`) | Overrides sandbox network access for this role. `scout` fails closed when this is `false`, or when `sandbox.enabled` is true and the effective value is false. |
 | `env_allowlist` | string array | empty | Additional environment variable names forwarded for this role. |
 | `tools` | string array | `scout`: `read`, `grep`, `find`, `ls`; `pi`: unset | Names match `[a-zA-Z0-9_.-]+`. With `pi`, passed as `--tools`. With `scout`, only `read`, `grep`, `find`, and `ls` are accepted. |
-| `max_heap_mb` | integer | `512` for `pi`/`command`; `64` for `scout` | `64..65536`. Reserved in the memory admission check for every backend. For `pi`/`command` it is also enforced through `NODE_OPTIONS=--max-old-space-size` and, when `cgroup_memory_max` is true, `systemd-run`; `scout` runs in-process and only reserves it during admission. |
+| `max_heap_mb` | integer | `512` for `pi`/`command`; `64` for `scout` | `64..65536`. Reserved in the memory admission check for every backend. For `pi`/`command` it also sets `NODE_OPTIONS=--max-old-space-size`, which limits only Node.js old-space memory, not arbitrary command processes. Separately, when `cgroup_memory_max` is true, `systemd-run` sets a cgroup memory limit of `max_heap_mb + 64` MiB on the worker; `scout` runs in-process and only reserves it during admission. |
 | `timeout_s` | integer | `300` | `1..86400`. Per-run timeout. A timeout settles the run as failed (or unproven) with `stopped: false`, not as an explicit stop. |
 
 ## State directory layout

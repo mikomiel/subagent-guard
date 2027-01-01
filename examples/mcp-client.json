@@ -5,10 +5,10 @@
       "args": [
         "mcp",
         "--config",
-        "/workspace/example/subagent-guard.json"
+        "/etc/subagent-guard/subagent-guard.json"
       ],
       "env": {
-        "SUBAGENT_GUARD_CONFIG": "/workspace/example/subagent-guard.json"
+        "SUBAGENT_GUARD_CONFIG": "/etc/subagent-guard/subagent-guard.json"
       }
     }
   }
