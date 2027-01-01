@@ -28,10 +28,11 @@ block:
 }
 ```
 
-A present `sandbox` block enables Bubblewrap by default. If you set
-`sandbox.enabled` to `false`, only `scout` roles check the allowlist. With the
-sandbox enabled, workers have no network unless `sandbox.allow_network` or the
-`allow_network` field of the role is `true`. `scout` roles need it.
+A present `sandbox` block enables Bubblewrap by default for `command` and `pi`
+roles. `scout` roles run in the supervisor process and never use Bubblewrap. If
+you set `sandbox.enabled` to `false`, only `scout` roles check the allowlist.
+With the sandbox enabled, workers have no network unless `sandbox.allow_network`
+or the `allow_network` field of the role is `true`. `scout` roles need it.
 
 ## Exposed tools
 
