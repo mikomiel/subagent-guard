@@ -1,6 +1,7 @@
 """Offline consumer contract for the pinned merge-guard checkout."""
 
 import re
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -265,5 +266,27 @@ assert decision(dict(pr, changed_files=2), diff=dict(comparison, files=mixed)) =
     False,
     "sensitive_paths",
 )
+
+# Join the samples, so that the scanner does not find them in this file.
+for parts, status in (
+    (("", "run", "subagent", "home"), 0),
+    (("see:", "run", "subagent", "home"), 0),
+    (("", "home"), 1),
+    (("", "mnt", "c", "home"), 1),
+    (("-I", "home"), 1),
+    (("", "run", "other", "home"), 1),
+    (("", "tmp", "run", "subagent", "home"), 1),
+    (("", "RUN", "subagent", "home"), 1),
+    (("", "run", "subagent", "opt"), 1),
+    (("", "run", "subagent", "Users"), 1),
+):
+    sample = "/".join((*parts, "example", "file"))
+    scan = subprocess.run(
+        [sys.executable, "-I", "scripts/check_public.py"],
+        input=sample.encode(),
+        capture_output=True,
+        check=False,
+    )
+    assert scan.returncode == status, sample
 
 print("Review policy checks passed")
