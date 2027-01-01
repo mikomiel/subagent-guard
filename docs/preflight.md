@@ -7,7 +7,7 @@ three write one JSON document to `stdout` and keep diagnostics on `stderr`.
 ## Offline configuration check
 
 ```sh
-subagent-guard check --config /workspace/example/subagent-guard.json
+subagent-guard check --config /etc/subagent-guard/subagent-guard.json
 ```
 
 `check` parses and validates the configuration, then verifies local
@@ -28,7 +28,7 @@ Only env variable presence is reported; values are never printed.
 ## Live host preflight
 
 ```sh
-subagent-guard doctor --config /workspace/example/subagent-guard.json
+subagent-guard doctor --config /etc/subagent-guard/subagent-guard.json
 ```
 
 `doctor` runs every `check` and adds live host checks:
@@ -50,7 +50,7 @@ Both commands print one object:
 ```json
 {
   "mode": "doctor",
-  "config_path": "/workspace/example/subagent-guard.json",
+  "config_path": "/etc/subagent-guard/subagent-guard.json",
   "ok": true,
   "roles": ["implementer", "scout"],
   "checks": [
@@ -78,7 +78,7 @@ be loaded, the report still contains a failed `config` check.
 ## Listing runs without a run ID
 
 ```sh
-subagent-guard status --config /workspace/example/subagent-guard.json --all
+subagent-guard status --config /etc/subagent-guard/subagent-guard.json --all
 ```
 
 `status` accepts either `--run-id ID` (one run snapshot, the existing behavior)

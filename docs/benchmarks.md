@@ -27,7 +27,8 @@ Memory admission uses `MemAvailable` from `/proc/meminfo` and each role's
 
 1. Start a short run with a configured role and keep its `run_id`.
 2. While it is active, inspect the supervisor and child processes with your
-   usual process tooling (for example `ps -o pid,rss,cmd` or `smem`).
+   usual process tooling (for example `ps -e -o pid,ppid,rss,comm`, which does
+   not show prompts or process arguments).
 3. After it exits, compare the run snapshot's `available_mb` and
    `reserved_mb` with the measured RSS.
 
