@@ -3,7 +3,7 @@
   "owner": {
     "name": "mikomiel"
   },
-  "description": "Low-RAM background subagent supervision with confinement and proof of exit",
+  "description": "Run background workers for coding agents on Linux, with memory checks and process cleanup.",
   "plugins": [
     {
       "name": "subagent-guard",

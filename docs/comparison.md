@@ -32,19 +32,22 @@ confinement, lifecycle hooks, and a stdio MCP server.
   sandbox settings come only from the operator configuration file; MCP callers
   choose only configured role names, workdirs, prompts, and bounded wait/stop
   controls.
-- **Windows Bubblewrap confinement.** Bubblewrap requires Linux user and mount
-  namespaces. `scout` roles run without it; `command` and `pi` roles require
-  Linux when confinement is enabled.
+- **macOS or Windows workers.** Every backend, `scout` too, needs a readable
+  `/proc/meminfo` for the memory check. Without it, no worker starts.
 
 ## Compared with simpler options
 
 | Option | What it gives you | What it does not give you |
 | --- | --- | --- |
 | Shell `&` / `nohup` | Starts a process in the background. | No memory admission, no process-group proof of exit, no writer lock, no bounded output summary, no MCP envelope. |
-| Harness-native subagents | Convenient delegation inside one coding-agent harness. | Ties runs to the parent session; no shared operator policy across harnesses, no supervisor-observed exit proof or durable writer hold. |
+| Harness-native subagents | Convenient delegation inside one coding-agent harness. | Lifecycle, memory and sandbox rules depend on the harness. No shared operator policy across harnesses, and no durable writer hold after an unproven exit. |
 | `systemd-run --scope` | cgroup memory limits and process isolation. | No Bubblewrap filesystem allowlist, no per-run writer lock, no NDJSON reduction, no MCP server. (`cgroup_memory_max` wraps the worker command, outside Bubblewrap when both are enabled, with `systemd-run --user --scope` and `MemoryMax`.) |
 | Container or VM | Strong isolation boundary. | Still needs an in-container supervisor for admission, process-group cleanup, hooks, and bounded result summaries; inside a typical container Bubblewrap also needs unprivileged user namespaces. |
 | `subagent-guard` | Low-memory supervisor with admission guards, proven exits, optional Bubblewrap confinement, hooks, locking, and MCP/Pi integrations. | Not a VM/kernel boundary, not a distributed scheduler, not a secret broker. |
+
+Some harnesses can also run whole sessions in the background, for example
+[Claude Code agent view](https://code.claude.com/docs/en/agent-view). Check what
+yours offers first.
 
 ## Choosing a backend
 

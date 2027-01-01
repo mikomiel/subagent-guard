@@ -1,56 +1,62 @@
 # Quickstart
 
 This walkthrough takes an installed `subagent-guard` binary through one
-background worker run and shows how to read the result. It uses only synthetic
-paths and needs no model provider, network, or Pi installation.
+background worker run and shows how to read the result. It needs no model
+provider, network, or Pi installation.
 
-The CLI worker run requires Linux with readable `/proc/meminfo` for memory
-admission; on another platform admission fails closed. The examples use
-`/workspace/example`; choose any user-writable directory you control.
+The worker run requires Linux with a readable `/proc/meminfo` for the memory
+check. On another platform no worker starts. The [README](../README.md) shows how
+to install the binary.
 
 ## 1. Run one worker
 
-The fastest first run uses the `command` backend, which launches an executable
-you configure. Copy the example script or create your own that emits NDJSON
-events on standard output:
+The fastest first run uses the `command` backend. It starts an executable that
+you configure and that prints NDJSON events on standard output. These commands
+create a worker script and a configuration in a new directory:
 
 ```sh
-mkdir -p /workspace/example/work
-cat > /workspace/example/work/worker.sh <<'SH'
+Q="$HOME/subagent-guard-quickstart"
+mkdir -p "$Q/work"
+
+cat > "$Q/work/worker.sh" <<'SH'
 #!/bin/sh
 set -eu
 printf '%s\n' '{"type":"tool_execution_start","toolName":"read"}'
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"demo reply"}],"usage":{"input":4,"output":2,"totalTokens":6}}}'
 SH
-chmod +x /workspace/example/work/worker.sh
-```
 
-Save this configuration as `/workspace/example/quickstart.json`:
-
-```json
+cat > "$Q/quickstart.json" <<JSON
 {
   "max_concurrent": 1,
   "min_available_mb": 64,
-  "state_dir": "/workspace/example/state",
+  "state_dir": "$Q/state",
   "roles": {
     "demo": {
       "backend": "command",
-      "command": ["/bin/sh", "/workspace/example/work/worker.sh"],
+      "command": ["/bin/sh", "$Q/work/worker.sh"],
       "readonly": true,
       "max_heap_mb": 64,
       "timeout_s": 30
     }
   }
 }
+JSON
 ```
 
-Run it:
+Check the configuration. Expect `"ok": true`. See
+[Preflight and diagnostics](preflight.md) for the other fields.
+
+```sh
+subagent-guard check --config "$Q/quickstart.json"
+```
+
+Run the worker. A `command` worker does not receive the prompt.
 
 ```sh
 subagent-guard run \
-  --config /workspace/example/quickstart.json \
+  --config "$Q/quickstart.json" \
   --role demo \
-  --workdir /workspace/example/work \
+  --workdir "$Q/work" \
   --prompt "demo"
 ```
 
@@ -79,8 +85,10 @@ the supervisor's own observations, not anything the worker claims:
 Inspect the run later by ID with the CLI:
 
 ```sh
-subagent-guard status --config /workspace/example/quickstart.json --run-id <run_id>
+subagent-guard status --config "$Q/quickstart.json" --run-id <run_id>
 ```
+
+When you are done, delete `~/subagent-guard-quickstart`.
 
 Over MCP, `subagent_status` without `run_id` lists all known runs and configured
 role summaries, and `subagent_stop` stops a running worker; see
@@ -95,6 +103,7 @@ The repository ships a self-contained demo that wraps the same idea in a
 script:
 
 ```sh
+git clone https://github.com/mikomiel/subagent-guard && cd subagent-guard
 go build -o /tmp/subagent-guard ./cmd/subagent-guard
 SUBAGENT_GUARD_BIN=/tmp/subagent-guard examples/demo/run.sh
 ```
