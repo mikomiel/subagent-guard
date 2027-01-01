@@ -8,12 +8,30 @@ clients, and writes all diagnostic and panic logs strictly to `stderr`.
 ## Start the server
 
 ```sh
-subagent-guard mcp --config /workspace/example/subagent-guard.json
+subagent-guard mcp --config /etc/subagent-guard/subagent-guard.json
 ```
 
 If `--config` is omitted, `subagent-guard mcp` reads `SUBAGENT_GUARD_CONFIG`.
 If neither is set, it exits with code `2`. See
 [examples/mcp-client.json](../examples/mcp-client.json) for a client snippet.
+
+Keep the operator configuration file outside every worker workspace. A worker
+that can write the file can change what the supervisor runs on the next start.
+In that file, set an explicit workspace allowlist in the top-level `sandbox`
+block:
+
+```json
+{
+  "sandbox": {
+    "allowed_workdir_roots": ["/workspace/example/project"]
+  }
+}
+```
+
+A present `sandbox` block enables Bubblewrap by default. If you set
+`sandbox.enabled` to `false`, only `scout` roles check the allowlist. With the
+sandbox enabled, workers have no network unless `sandbox.allow_network` or the
+`allow_network` field of the role is `true`. `scout` roles need it.
 
 ## Exposed tools
 
@@ -57,7 +75,7 @@ When a worker exits with `exit_state: "unproven"`, `subagent-guard` persists a
 remains, clear the hold explicitly from the CLI:
 
 ```sh
-subagent-guard unlock --config /workspace/example/subagent-guard.json --workdir /workspace/example
+subagent-guard unlock --config /etc/subagent-guard/subagent-guard.json --workdir /workspace/example/project
 ```
 
 ## MCP Tasks evaluation

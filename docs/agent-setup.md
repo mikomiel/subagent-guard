@@ -78,14 +78,17 @@ Then:
   selected workspace directory itself (not its parent), and an explicit
   `max_heap_mb` and `timeout_s`. Ask me before allowing any broader or
   additional root.
+- If I ask for a hook, create or review a small executable that reads the
+  documented JSON event on stdin, fails closed, and never logs secrets. Do this before
+  `check` and `doctor`, or run both again after you create the hook.
 - Run `subagent-guard check --config <path>` and
   `subagent-guard doctor --config <path>`. Explain failures such as missing
   Bubblewrap, restricted user namespaces, or rejected workdirs.
-- If I ask for a hook, create or review a small executable that reads the
-  documented JSON event on stdin, fails closed, and never logs secrets.
 - Never ask me to paste credentials into chat.
-- Show the first run command and explain how to read `supervisor_evidence`
-  (exit_state, changed_paths, hooks) rather than trusting worker prose.
+- Show the first run command and explain how to read its result rather than
+  trusting worker prose. The CLI prints a flat snapshot with top-level
+  `exit_state`, `changed_paths`, and `hooks`. MCP tools return these fields
+  under `supervisor_evidence`.
 - Ask me before using sudo or editing global configuration, and never disable
   TLS verification or weaken sandbox settings.
 ```

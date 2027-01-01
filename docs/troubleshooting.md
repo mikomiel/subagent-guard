@@ -68,7 +68,7 @@ When a run exits with `exit_state: "unproven"`, `subagent-guard` persists a
 2. Clear the durable marker explicitly:
 
    ```sh
-   subagent-guard unlock --config /workspace/example/subagent-guard.json \
+   subagent-guard unlock --config /etc/subagent-guard/subagent-guard.json \
      --workdir /workspace/example/project
    ```
 
