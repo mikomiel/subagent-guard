@@ -17,7 +17,7 @@ var versionOverride string
 //
 // Go 1.24+ (go 1.27.5 in go.mod) automatically stamps the checked-out Git tag
 // (vX.Y.Z) into debug.BuildInfo.Main.Version on unmodified tagged builds, which
-// covers both `go install ...@vX.Y.Z` and mikomiel/merge-guard/actions/release-go.
+// covers both `go install ...@vX.Y.Z` and mikomiel/exactmerge/actions/release-go.
 // Only untagged or dirty development builds report "(devel)" and map to "dev".
 // Container builds set versionOverride with -ldflags because the build context
 // has no Git metadata.
