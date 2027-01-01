@@ -30,7 +30,7 @@ func TestClaudePluginManifestAndSkill(t *testing.T) {
 				Source string `json:"source"`
 				URL    string `json:"url"`
 			} `json:"source"`
-			Strict     bool     `json:"strict"`
+			Strict     *bool    `json:"strict"`
 			Skills     []string `json:"skills"`
 			UserConfig map[string]struct {
 				Type     string `json:"type"`
@@ -55,7 +55,7 @@ func TestClaudePluginManifestAndSkill(t *testing.T) {
 	if len(plugin.Skills) != 1 || plugin.Skills[0] != "./integrations/claude/skills/subagent-workflow" {
 		t.Fatalf("unexpected plugin skills: %v", plugin.Skills)
 	}
-	if plugin.Strict {
+	if plugin.Strict == nil || *plugin.Strict {
 		t.Fatal("plugin strict must be false")
 	}
 	config, ok := plugin.UserConfig["config_path"]
