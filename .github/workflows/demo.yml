@@ -45,6 +45,11 @@ jobs:
           set -euo pipefail
           examples/demo/run.sh | tee "$RUNNER_TEMP/demo.json" |
             jq --exit-status '.state == "completed" and .exit_state == "proven" and .final_reply == "demo reply"'
+          # The demo worker leaves this process behind; the supervisor must stop it.
+          if pgrep --full --exact 'sleep 300'; then
+            echo "the background process of the demo worker is still alive" >&2
+            exit 1
+          fi
       - name: Run the self-contained scout end-to-end test
         env:
           GOTOOLCHAIN: local
