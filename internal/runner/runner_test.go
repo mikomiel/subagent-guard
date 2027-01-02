@@ -3323,3 +3323,116 @@ func FuzzStreamReducer(f *testing.F) {
 		}
 	})
 }
+
+func TestPiAssistantStopReasonClassification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		backend        string
+		events         string
+		wantState      string
+		wantErr        string
+		wantStopReason string
+		wantAssistErr  string
+		wantReply      string
+	}{
+		{
+			name:           "pi error stopReason fails closed",
+			backend:        "pi",
+			events:         `{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"provider error 402"}}` + "\n",
+			wantState:      StateFailed,
+			wantErr:        "pi assistant message ended with stopReason=error",
+			wantStopReason: "error",
+			wantAssistErr:  "provider error 402",
+			wantReply:      "",
+		},
+		{
+			name:           "pi aborted stopReason fails closed",
+			backend:        "pi",
+			events:         `{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"request aborted"}}` + "\n",
+			wantState:      StateFailed,
+			wantErr:        "pi assistant message ended with stopReason=aborted",
+			wantStopReason: "aborted",
+			wantAssistErr:  "request aborted",
+			wantReply:      "",
+		},
+		{
+			name:    "pi transient error cleared by subsequent stop",
+			backend: "pi",
+			events: `{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"transient 503"}}` + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"recovered"}],"stopReason":"stop"}}` + "\n",
+			wantState:      StateCompleted,
+			wantErr:        "",
+			wantStopReason: "stop",
+			wantAssistErr:  "",
+			wantReply:      "recovered",
+		},
+		{
+			name:           "command backend ignores pi stopReason",
+			backend:        "command",
+			events:         `{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"ignored"}}` + "\n",
+			wantState:      StateCompleted,
+			wantErr:        "",
+			wantStopReason: "error",
+			wantAssistErr:  "ignored",
+			wantReply:      "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := filepath.Join(t.TempDir(), "worker.sh")
+			body := "#!/bin/sh\ncat <<'EOF'\n" + tc.events + "EOF\nexit 0\n"
+			if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			role := config.RoleConfig{
+				Backend:   tc.backend,
+				Readonly:  true,
+				MaxHeapMB: 128,
+				TimeoutS:  10,
+			}
+			if tc.backend == "pi" {
+				role.Binary = script
+			} else {
+				role.Command = []string{script}
+			}
+			mgr, err := NewManager(Options{
+				Config: config.Config{
+					MaxConcurrent:  1,
+					MinAvailableMB: 1,
+					MaxOutputBytes: 4096,
+					GracePeriodMS:  1000,
+					StateDir:       filepath.Join(t.TempDir(), "state"),
+					Roles:          map[string]config.RoleConfig{"w": role},
+				},
+				Guard: &memguard.Guard{MinAvailableMB: 1, ReadMeminfo: enoughMem},
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			t.Cleanup(func() { _ = mgr.Close() })
+			done, err := mgr.RunSync(t.Context(), SpawnRequest{Role: "w", Workdir: t.TempDir(), Prompt: "check"})
+			if err != nil {
+				t.Fatalf("RunSync: %v", err)
+			}
+			if done.State != tc.wantState || done.ExitCode != 0 || done.ExitState != procgroup.ExitProven {
+				t.Fatalf("state/exit = (%s, %d, %s), want (%s, 0, proven)", done.State, done.ExitCode, done.ExitState, tc.wantState)
+			}
+			if done.Error != tc.wantErr {
+				t.Fatalf("Error = %q, want %q", done.Error, tc.wantErr)
+			}
+			if done.AssistantStopReason != tc.wantStopReason || done.AssistantError != tc.wantAssistErr {
+				t.Fatalf("assistant = (%q, %q), want (%q, %q)", done.AssistantStopReason, done.AssistantError, tc.wantStopReason, tc.wantAssistErr)
+			}
+			if done.FinalReply != tc.wantReply {
+				t.Fatalf("FinalReply = %q, want %q", done.FinalReply, tc.wantReply)
+			}
+		})
+	}
+}

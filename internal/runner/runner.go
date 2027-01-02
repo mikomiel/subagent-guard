@@ -115,40 +115,42 @@ type ContinueRequest struct {
 
 // JobSnapshot is the JSON-serializable state of one worker run.
 type JobSnapshot struct {
-	RunID            string              `json:"run_id"`
-	ParentRunID      string              `json:"parent_run_id,omitempty"`
-	Role             string              `json:"role"`
-	Backend          string              `json:"backend"`
-	Workdir          string              `json:"workdir"`
-	State            string              `json:"state"`
-	ExitCode         int                 `json:"exit_code"`
-	ExitState        procgroup.ExitState `json:"exit_state"`
-	Stopped          bool                `json:"stopped"`
-	Error            string              `json:"error,omitempty"`
-	SessionPath      string              `json:"session_path"`
-	OutputPath       string              `json:"output_path"`
-	StderrPath       string              `json:"stderr_path"`
-	StartedAt        time.Time           `json:"started_at"`
-	FinishedAt       *time.Time          `json:"finished_at,omitempty"`
-	Turns            int                 `json:"turns"`
-	LastTool         string              `json:"last_tool"`
-	Usage            Usage               `json:"usage"`
-	FinalReply       string              `json:"final_reply"`
-	ReplyTruncated   bool                `json:"reply_truncated"`
-	Lines            int64               `json:"lines"`
-	Bytes            int64               `json:"bytes"`
-	MalformedLines   int64               `json:"malformed_lines"`
-	OversizedLines   int64               `json:"oversized_lines"`
-	SpillBytes       int64               `json:"spill_bytes"`
-	SpillTruncated   bool                `json:"spill_truncated"`
-	GitRepo          bool                `json:"git_repo"`
-	ChangedPaths     []string            `json:"changed_paths"`
-	DiffStat         string              `json:"diff_stat"`
-	ObservationError string              `json:"observation_error,omitzero"`
-	Sandbox          SandboxDiag         `json:"sandbox"`
-	Hooks            HookDiag            `json:"hooks"`
-	AvailableMB      int                 `json:"available_mb"`
-	ReservedMB       int                 `json:"reserved_mb"`
+	RunID               string              `json:"run_id"`
+	ParentRunID         string              `json:"parent_run_id,omitempty"`
+	Role                string              `json:"role"`
+	Backend             string              `json:"backend"`
+	Workdir             string              `json:"workdir"`
+	State               string              `json:"state"`
+	ExitCode            int                 `json:"exit_code"`
+	ExitState           procgroup.ExitState `json:"exit_state"`
+	Stopped             bool                `json:"stopped"`
+	Error               string              `json:"error,omitempty"`
+	SessionPath         string              `json:"session_path"`
+	OutputPath          string              `json:"output_path"`
+	StderrPath          string              `json:"stderr_path"`
+	StartedAt           time.Time           `json:"started_at"`
+	FinishedAt          *time.Time          `json:"finished_at,omitempty"`
+	Turns               int                 `json:"turns"`
+	LastTool            string              `json:"last_tool"`
+	Usage               Usage               `json:"usage"`
+	FinalReply          string              `json:"final_reply"`
+	ReplyTruncated      bool                `json:"reply_truncated"`
+	AssistantStopReason string              `json:"assistant_stop_reason,omitempty"`
+	AssistantError      string              `json:"assistant_error,omitempty"`
+	Lines               int64               `json:"lines"`
+	Bytes               int64               `json:"bytes"`
+	MalformedLines      int64               `json:"malformed_lines"`
+	OversizedLines      int64               `json:"oversized_lines"`
+	SpillBytes          int64               `json:"spill_bytes"`
+	SpillTruncated      bool                `json:"spill_truncated"`
+	GitRepo             bool                `json:"git_repo"`
+	ChangedPaths        []string            `json:"changed_paths"`
+	DiffStat            string              `json:"diff_stat"`
+	ObservationError    string              `json:"observation_error,omitzero"`
+	Sandbox             SandboxDiag         `json:"sandbox"`
+	Hooks               HookDiag            `json:"hooks"`
+	AvailableMB         int                 `json:"available_mb"`
+	ReservedMB          int                 `json:"reserved_mb"`
 }
 
 func (s *JobSnapshot) normalize() {
@@ -161,6 +163,8 @@ func (s *JobSnapshot) normalize() {
 	}
 	s.LastTool = sanitizeUTF8(s.LastTool)
 	s.FinalReply = sanitizeUTF8(s.FinalReply)
+	s.AssistantStopReason = sanitizeUTF8(s.AssistantStopReason)
+	s.AssistantError = sanitizeUTF8(s.AssistantError)
 	s.Error = sanitizeUTF8(s.Error)
 	s.DiffStat = sanitizeUTF8(s.DiffStat)
 	s.ObservationError = sanitizeUTF8(s.ObservationError)
@@ -785,13 +789,19 @@ func (m *Manager) execute(
 		sum := mr.reducer.Summary()
 		finishedAt := m.now().UTC()
 
+		var assistantErr error
 		state := StateFailed
 		if res.ExitState != procgroup.ExitProven {
 			state = StateUnproven
 		} else if res.Stopped {
 			state = StateStopped
 		} else if !timedOut && runErr == nil && res.ExitCode == 0 {
-			state = StateCompleted
+			if spec.Role.Backend == "pi" && (sum.AssistantStopReason == "error" || sum.AssistantStopReason == "aborted") {
+				state = StateFailed
+				assistantErr = fmt.Errorf("pi assistant message ended with stopReason=%s", sum.AssistantStopReason)
+			} else {
+				state = StateCompleted
+			}
 		}
 
 		var (
@@ -834,7 +844,7 @@ func (m *Manager) execute(
 		}
 
 		errText := ""
-		for _, candidate := range []error{runErr, cleanupEr, outCloseErr, errCloseErr, lockErr, stageErr, postExitErr} {
+		for _, candidate := range []error{runErr, assistantErr, cleanupEr, outCloseErr, errCloseErr, lockErr, stageErr, postExitErr} {
 			if candidate != nil {
 				if errText != "" {
 					errText += "; "
@@ -1462,6 +1472,8 @@ func applySummary(s *JobSnapshot, sum Summary) {
 	s.Usage = sum.Usage
 	s.FinalReply = sum.FinalReply
 	s.ReplyTruncated = sum.ReplyTruncated
+	s.AssistantStopReason = sum.AssistantStopReason
+	s.AssistantError = sum.AssistantError
 	s.Lines = sum.Lines
 	s.Bytes = sum.Bytes
 	s.MalformedLines = sum.MalformedLines

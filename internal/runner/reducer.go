@@ -31,17 +31,19 @@ type Usage struct {
 
 // Summary holds the constant-memory reduction of a worker output stream.
 type Summary struct {
-	Turns          int    `json:"turns"`
-	LastTool       string `json:"last_tool"`
-	Usage          Usage  `json:"usage"`
-	FinalReply     string `json:"final_reply"`
-	ReplyTruncated bool   `json:"reply_truncated"`
-	Lines          int64  `json:"lines"`
-	Bytes          int64  `json:"bytes"`
-	MalformedLines int64  `json:"malformed_lines"`
-	OversizedLines int64  `json:"oversized_lines"`
-	SpillBytes     int64  `json:"spill_bytes"`
-	SpillTruncated bool   `json:"spill_truncated"`
+	Turns               int    `json:"turns"`
+	LastTool            string `json:"last_tool"`
+	Usage               Usage  `json:"usage"`
+	FinalReply          string `json:"final_reply"`
+	ReplyTruncated      bool   `json:"reply_truncated"`
+	AssistantStopReason string `json:"assistant_stop_reason,omitempty"`
+	AssistantError      string `json:"assistant_error,omitempty"`
+	Lines               int64  `json:"lines"`
+	Bytes               int64  `json:"bytes"`
+	MalformedLines      int64  `json:"malformed_lines"`
+	OversizedLines      int64  `json:"oversized_lines"`
+	SpillBytes          int64  `json:"spill_bytes"`
+	SpillTruncated      bool   `json:"spill_truncated"`
 }
 
 // ReducerOptions configures a StreamReducer.
@@ -222,9 +224,11 @@ type rawContentBlock struct {
 }
 
 type rawMessage struct {
-	Role    string         `json:"role"`
-	Content jsontext.Value `json:"content"`
-	Usage   *rawUsage      `json:"usage"`
+	Role         string         `json:"role"`
+	Content      jsontext.Value `json:"content"`
+	Usage        *rawUsage      `json:"usage"`
+	StopReason   string         `json:"stopReason"`
+	ErrorMessage string         `json:"errorMessage"`
 }
 
 type rawEvent struct {
@@ -271,6 +275,14 @@ func (r *StreamReducer) processLineLocked(raw []byte) {
 		if ev.Message != nil && ev.Message.Role == "assistant" {
 			r.summary.Turns++
 			r.turnCounted = true
+			stopReason, _ := truncateUTF8(sanitizeUTF8(strings.TrimSpace(ev.Message.StopReason)), 64)
+			r.summary.AssistantStopReason = stopReason
+			if errMsg := strings.TrimSpace(ev.Message.ErrorMessage); errMsg != "" {
+				truncated, _ := truncateUTF8(sanitizeUTF8(errMsg), r.maxOutputBytes)
+				r.summary.AssistantError = truncated
+			} else {
+				r.summary.AssistantError = ""
+			}
 			if text, ok := extractAssistantText(ev.Message.Content); ok {
 				reply, trunc := truncateUTF8(sanitizeUTF8(text), r.maxOutputBytes)
 				r.summary.FinalReply = reply

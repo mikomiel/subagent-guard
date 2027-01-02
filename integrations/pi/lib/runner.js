@@ -194,6 +194,8 @@ export function formatRunEnvelope(run) {
     worker_output: {
       final_reply: run.finalReply,
       reply_truncated: Boolean(run.replyTruncated),
+      ...(run.assistantStopReason ? { assistant_stop_reason: run.assistantStopReason } : {}),
+      ...(run.assistantError ? { assistant_error: run.assistantError } : {}),
       turns: run.turns,
       last_tool: run.lastTool,
       usage: normalizeUsage(run.usage),
@@ -506,6 +508,9 @@ export function createRunSupervisor(options = {}) {
     run.hooks = normalizeHooks(snap.hooks);
     run.finalReply = typeof snap.final_reply === "string" ? snap.final_reply : "";
     run.replyTruncated = Boolean(snap.reply_truncated);
+    run.assistantStopReason =
+      typeof snap.assistant_stop_reason === "string" ? snap.assistant_stop_reason : "";
+    run.assistantError = typeof snap.assistant_error === "string" ? snap.assistant_error : "";
     run.error = typeof snap.error === "string" ? snap.error : "";
     run.finishedAt =
       typeof snap.finished_at === "string" && snap.finished_at
@@ -745,6 +750,8 @@ export function createRunSupervisor(options = {}) {
       hooks: normalizeHooks(null),
       finalReply: "",
       replyTruncated: false,
+      assistantStopReason: "",
+      assistantError: "",
       error: "",
       startedAt: new Date(startedAtMs).toISOString(),
       startedAtMs,

@@ -76,12 +76,14 @@ type SupervisorEvidence struct {
 
 // WorkerOutput isolates untrusted text and parsed event summaries emitted by the worker.
 type WorkerOutput struct {
-	FinalReply     string       `json:"final_reply"`
-	ReplyTruncated bool         `json:"reply_truncated"`
-	Turns          int          `json:"turns"`
-	LastTool       string       `json:"last_tool"`
-	Usage          runner.Usage `json:"usage"`
-	Untrusted      bool         `json:"untrusted"`
+	FinalReply          string       `json:"final_reply"`
+	ReplyTruncated      bool         `json:"reply_truncated"`
+	AssistantStopReason string       `json:"assistant_stop_reason,omitempty"`
+	AssistantError      string       `json:"assistant_error,omitempty"`
+	Turns               int          `json:"turns"`
+	LastTool            string       `json:"last_tool"`
+	Usage               runner.Usage `json:"usage"`
+	Untrusted           bool         `json:"untrusted"`
 }
 
 // RunEnvelope separates supervisor-observed facts from untrusted worker prose.
@@ -552,12 +554,14 @@ func toRunEnvelope(snap runner.JobSnapshot, timedOut bool) RunEnvelope {
 			},
 		},
 		WorkerOutput: WorkerOutput{
-			FinalReply:     snap.FinalReply,
-			ReplyTruncated: snap.ReplyTruncated,
-			Turns:          snap.Turns,
-			LastTool:       snap.LastTool,
-			Usage:          snap.Usage,
-			Untrusted:      true,
+			FinalReply:          snap.FinalReply,
+			ReplyTruncated:      snap.ReplyTruncated,
+			AssistantStopReason: snap.AssistantStopReason,
+			AssistantError:      snap.AssistantError,
+			Turns:               snap.Turns,
+			LastTool:            snap.LastTool,
+			Usage:               snap.Usage,
+			Untrusted:           true,
 		},
 	}
 }

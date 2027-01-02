@@ -476,3 +476,39 @@ func TestMCPPanicRecoveryAndStaleWait(t *testing.T) {
 		t.Fatalf("expected RUN_NOT_LIVE, err=%v isErr=%t text=%s", err, staleRes.IsError, callText(staleRes))
 	}
 }
+
+func TestWorkerOutputIsolatesAssistantError(t *testing.T) {
+	t.Parallel()
+
+	snap := runner.JobSnapshot{
+		RunID:               "err123",
+		Role:                "researcher",
+		Backend:             "pi",
+		Workdir:             "/tmp/synthetic",
+		State:               runner.StateFailed,
+		ExitCode:            0,
+		ExitState:           procgroup.ExitProven,
+		Error:               "pi assistant message ended with stopReason=error",
+		AssistantStopReason: "error",
+		AssistantError:      "untrusted provider message",
+	}
+	env := toRunEnvelope(snap, false)
+	if env.SupervisorEvidence.Error != "pi assistant message ended with stopReason=error" {
+		t.Fatalf("unexpected supervisor error: %q", env.SupervisorEvidence.Error)
+	}
+	if strings.Contains(env.SupervisorEvidence.Error, "untrusted provider message") {
+		t.Fatalf("untrusted assistant error leaked into supervisor_evidence: %+v", env.SupervisorEvidence)
+	}
+	if !env.WorkerOutput.Untrusted || env.WorkerOutput.AssistantStopReason != "error" || env.WorkerOutput.AssistantError != "untrusted provider message" {
+		t.Fatalf("unexpected worker_output: %+v", env.WorkerOutput)
+	}
+
+	clean := toRunEnvelope(runner.JobSnapshot{RunID: "ok123", State: runner.StateCompleted}, false)
+	encoded, err := jsonv2.Marshal(clean)
+	if err != nil {
+		t.Fatalf("marshal clean envelope: %v", err)
+	}
+	if strings.Contains(string(encoded), "assistant_stop_reason") || strings.Contains(string(encoded), "assistant_error") {
+		t.Fatalf("expected empty assistant error fields omitted: %s", encoded)
+	}
+}
