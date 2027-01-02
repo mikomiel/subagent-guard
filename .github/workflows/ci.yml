@@ -25,7 +25,7 @@ jobs:
       - id: engine
         name: Read the ExactMerge release that merges here
         run: |
-          echo "sha=$(sed -nE 's/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p' .github/workflows/exactmerge-merge.yml)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(sed -nE 's/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p' .github/workflows/exactmerge.yml | head -n 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: mikomiel/exactmerge
@@ -87,7 +87,7 @@ jobs:
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: ${{ runner.os }}-go-
       - if: steps.code-filter.outputs.run_code == 'true'
-        uses: mikomiel/exactmerge/actions/go-check@c92905601bb107239283df82f80e90e0147e2d93  # v0.27.0
+        uses: mikomiel/exactmerge/actions/go-check@a4a4a23a7809055ed2ea0ee7b4b80140011a23e4  # v0.28.1
         with:
           targets: |
             linux/amd64
@@ -115,7 +115,7 @@ jobs:
         run: git tag v0.0.1
       - name: Build release archives
         if: steps.code-filter.outputs.run_code == 'true'
-        uses: mikomiel/exactmerge/actions/release-go@c92905601bb107239283df82f80e90e0147e2d93  # v0.27.0
+        uses: mikomiel/exactmerge/actions/release-go@a4a4a23a7809055ed2ea0ee7b4b80140011a23e4  # v0.28.1
         with:
           version: 0.0.1
           packages: ./cmd/subagent-guard
@@ -145,7 +145,7 @@ jobs:
   shared-scan:
     permissions:
       contents: read
-    uses: mikomiel/exactmerge/.github/workflows/reusable-public-content.yml@c92905601bb107239283df82f80e90e0147e2d93  # v0.27.0
+    uses: mikomiel/exactmerge/.github/workflows/reusable-public-content.yml@a4a4a23a7809055ed2ea0ee7b4b80140011a23e4  # v0.28.1
     with:
       check-identifiers: true
       allow-go-sum-blob-grammar: true

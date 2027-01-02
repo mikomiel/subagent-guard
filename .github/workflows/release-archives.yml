@@ -36,7 +36,7 @@ jobs:
       # The tag exists only on this runner.
       - run: git tag v0.0.1
       - name: Build release archives
-        uses: mikomiel/exactmerge/actions/release-go@c92905601bb107239283df82f80e90e0147e2d93  # v0.27.0
+        uses: mikomiel/exactmerge/actions/release-go@a4a4a23a7809055ed2ea0ee7b4b80140011a23e4  # v0.28.1
         with:
           version: 0.0.1
           packages: ./cmd/subagent-guard
