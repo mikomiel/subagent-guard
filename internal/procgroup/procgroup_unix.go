@@ -1,7 +1,7 @@
 //go:build unix
 
 // Package procgroup runs a command in its own POSIX session and proves that
-// its process group has exited before returning.
+// its session (or process group on non-Linux Unix) has exited before returning.
 package procgroup
 
 import (
@@ -26,7 +26,7 @@ const Supported = true
 type ExitState string
 
 const (
-	// ExitProven means the process group returned ESRCH and pipe draining completed.
+	// ExitProven means all tracked processes in the session/group exited and pipe draining completed.
 	ExitProven ExitState = "proven"
 	// ExitUnproven means a child or pipe outlived reaping limits.
 	ExitUnproven ExitState = "unproven"
@@ -66,10 +66,12 @@ func cancelGroup(signal func(syscall.Signal) error, grace time.Duration, deadlin
 }
 
 // Run executes cmd in its own session (setsid) so cancellation signals the
-// entire process group (SIGTERM, grace window, then SIGKILL). Leftover group
-// members are sent SIGKILL after a normal leader exit too. ExitState is
-// ExitProven only when syscall.Kill(-pid, 0) confirms ESRCH and no pipe drain
-// hit WaitDelay.
+// entire process group (SIGTERM, grace window, then SIGKILL). On Linux, after
+// leader exit, it kills and verifies every process group remaining in that
+// POSIX session (processes that call setsid leave the session boundary). On
+// other Unix platforms, only the leader's process group is signaled and
+// checked. ExitState is ExitProven only when no live session/group member
+// remains and no pipe drain hit WaitDelay.
 func Run(cmd *exec.Cmd, grace time.Duration) (Result, error) {
 	if grace < 0 {
 		grace = 0
@@ -157,9 +159,8 @@ func Run(cmd *exec.Cmd, grace time.Duration) (Result, error) {
 	for !deadline.IsZero() && time.Now().Before(deadline) && signal(0) == nil {
 		time.Sleep(10 * time.Millisecond)
 	}
-	killErr := signal(syscall.SIGKILL)
-	pgid := cmd.Process.Pid
-	groupGone := isGroupDead(killErr, pgid)
+	sid := cmd.Process.Pid
+	groupGone := killSessionGroups(sid)
 	if !groupGone {
 		verifyWait := min(grace, 500*time.Millisecond)
 		if verifyWait <= 0 {
@@ -167,7 +168,7 @@ func Run(cmd *exec.Cmd, grace time.Duration) (Result, error) {
 		}
 		verifyDeadline := time.Now().Add(verifyWait)
 		for {
-			if isGroupDead(signal(0), pgid) {
+			if killSessionGroups(sid) {
 				groupGone = true
 				break
 			}
@@ -207,21 +208,53 @@ func Run(cmd *exec.Cmd, grace time.Duration) (Result, error) {
 	}, cmp.Or(waitErr, copyErr)
 }
 
-func isGroupDead(sigErr error, pgid int) bool {
-	if errors.Is(sigErr, syscall.ESRCH) || errors.Is(sigErr, os.ErrProcessDone) {
+func killSessionGroups(sid int) bool {
+	if sid <= 0 {
+		return false
+	}
+	killErr := syscall.Kill(-sid, syscall.SIGKILL)
+	if killErr != nil && !errors.Is(killErr, syscall.ESRCH) && !errors.Is(killErr, os.ErrProcessDone) {
+		return false
+	}
+	if runtime.GOOS != "linux" {
+		return errors.Is(killErr, syscall.ESRCH) || errors.Is(killErr, os.ErrProcessDone)
+	}
+	groups, ok := liveSessionGroups(sid)
+	if !ok {
+		return false
+	}
+	if len(groups) == 0 {
 		return true
 	}
-	if sigErr != nil || runtime.GOOS != "linux" {
+	for _, g := range groups {
+		_ = syscall.Kill(-g, syscall.SIGKILL)
+	}
+	return false
+}
+
+func isASCIIAllDigits(s string) bool {
+	if len(s) == 0 {
 		return false
 	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func liveSessionGroups(sid int) ([]int, bool) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return false
+		return nil, false
 	}
-	target := []byte(strconv.Itoa(pgid))
+	target := []byte(strconv.Itoa(sid))
+	var groups []int
+	var seen map[int]struct{}
 	for _, entry := range entries {
 		name := entry.Name()
-		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+		if !isASCIIAllDigits(name) {
 			continue
 		}
 		raw, err := os.ReadFile("/proc/" + name + "/stat")
@@ -229,23 +262,34 @@ func isGroupDead(sigErr error, pgid int) bool {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 				continue
 			}
-			return false
+			return nil, false
 		}
 		idx := bytes.LastIndexByte(raw, ')')
 		if idx < 0 || idx+1 >= len(raw) {
-			return false
+			return nil, false
 		}
 		fields := bytes.Fields(raw[idx+1:])
-		if len(fields) < 3 {
-			return false
-		}
-		if !bytes.Equal(fields[2], target) {
-			continue
+		if len(fields) < 4 {
+			return nil, false
 		}
 		state := string(fields[0])
-		if state != "Z" && state != "X" && state != "x" {
-			return false
+		if state == "Z" || state == "X" || state == "x" {
+			continue
+		}
+		if !bytes.Equal(fields[3], target) {
+			continue
+		}
+		pgrp, err := strconv.Atoi(string(fields[2]))
+		if err != nil || pgrp <= 0 {
+			return nil, false
+		}
+		if seen == nil {
+			seen = make(map[int]struct{})
+		}
+		if _, dup := seen[pgrp]; !dup {
+			seen[pgrp] = struct{}{}
+			groups = append(groups, pgrp)
 		}
 	}
-	return true
+	return groups, true
 }
