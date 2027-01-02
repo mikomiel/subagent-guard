@@ -231,9 +231,10 @@ func TestLiveBwrapConfinement(t *testing.T) {
 			`mkdir "$PI_CODING_AGENT_DIR/auth.json.lock"`,
 			`test -s "$PI_CODING_AGENT_DIR/role.json"`,
 			`test -s "$PI_CODING_AGENT_DIR/models.json"`,
-			`! (echo x > "$PI_CODING_AGENT_DIR/models.json") 2>/dev/null`,
-			`! (echo x > "$PI_CODING_AGENT_DIR/role.json") 2>/dev/null`,
-			`! rm -f "$PI_CODING_AGENT_DIR/models.json" 2>/dev/null`,
+			`if (echo x > "$PI_CODING_AGENT_DIR/models.json") 2>/dev/null; then exit 1; fi`,
+			`if (echo x > "$PI_CODING_AGENT_DIR/role.json") 2>/dev/null; then exit 1; fi`,
+			`if rm -f "$PI_CODING_AGENT_DIR/models.json" 2>/dev/null; then exit 1; fi`,
+			`if rm -f "$PI_CODING_AGENT_DIR/role.json" 2>/dev/null; then exit 1; fi`,
 			`echo ok`,
 		}, "; ")
 		plan, err := planner.Plan(PlanRequest{
