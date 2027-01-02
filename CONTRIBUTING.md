@@ -14,12 +14,12 @@ Use a C compiler when running Go's race detector locally (CI always runs
 `-race`).
 
 Clone the public policy engine once at the commit pinned in
-`.github/workflows/exactmerge-merge.yml` and run the offline consumer policy
+`.github/workflows/exactmerge.yml` and run the offline consumer policy
 checks:
 
 ```sh
 git clone https://github.com/mikomiel/exactmerge.git .policy-engine
-git -C .policy-engine checkout --detach "$(sed -nE 's/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p' .github/workflows/exactmerge-merge.yml)"
+git -C .policy-engine checkout --detach "$(sed -nE 's/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p' .github/workflows/exactmerge.yml | head -n 1)"
 python3 -I scripts/check_policy.py
 rm -rf .policy-engine
 ```
@@ -88,11 +88,11 @@ authorize a merge. If `main` moves, update your branch and obtain a fresh
 approval.
 
 `review-relay.yml` carries no token permissions and does not check out proposed
-code. `exactmerge-review.yml` and `exactmerge-merge.yml` run from the
-protected default branch and re-read live GitHub state before setting the
+code. `exactmerge.yml` runs from the
+protected default branch and re-reads live GitHub state before setting the
 `review` status or merging.
 
-After each merge, `exactmerge-advance.yml` updates one approved pull request of
+After each merge job, `advance` in `exactmerge.yml` updates one approved pull request of
 this repository that is behind `main`, so that its checks run again. It never
 merges.
 
