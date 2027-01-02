@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.2](https://github.com/mikomiel/subagent-guard/compare/v0.4.1...v0.4.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **procgroup:** reap and verify all process groups in worker session ([#80](https://github.com/mikomiel/subagent-guard/issues/80)) ([25e8d6a](https://github.com/mikomiel/subagent-guard/commit/25e8d6ad57ed04e4e33a531fbfbf134fe791c3b7))
+* **runner:** fail pi runs on assistant error stopReason ([#79](https://github.com/mikomiel/subagent-guard/issues/79)) ([e6ad7e1](https://github.com/mikomiel/subagent-guard/commit/e6ad7e1e1f79aed82e1e82c275ea6a382a41b8bf))
+
 ## [0.4.1](https://github.com/mikomiel/subagent-guard/compare/v0.4.0...v0.4.1) (2026-12-31)
 
 
